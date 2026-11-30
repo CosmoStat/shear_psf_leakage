@@ -1,26 +1,57 @@
 """
-This module allows to compute a theoretical estimate of the covariance matrix of the tau statistics
-to estimate systematic error from the PSF using rho and tau statistics.
+This module computes a semi-analytical estimate of the covariance matrix of the
+tau statistics used to propagate PSF systematics into weak-lensing two-point
+correlations.
 Author: Sacha Guerrini
 """
 
 import os
 
-import numpy as np
 import healpy as hp
-from astropy.io import fits
-
+import numpy as np
 import scipy.integrate as integrate
 import scipy.interpolate as interpolate
-
 import treecorr
+from astropy.io import fits
+
+
+def _make_interp(bins, values, extrap_small=True):
+    """Build a linear spline over ``bins`` with optional constant small-scale extrapolation."""
+    bins = np.asarray(bins, dtype=float)
+    values = np.asarray(values, dtype=float)
+    order = np.argsort(bins)
+    bins = bins[order]
+    values = values[order]
+    spl = interpolate.make_interp_spline(bins, values, k=1)
+    b0, b1 = float(bins[0]), float(bins[-1])
+    v0 = float(values[0])
+
+    def func(x):
+        x_arr = np.asarray(x, dtype=float)
+        out = np.zeros_like(x_arr)
+        in_range = (x_arr >= b0) & (x_arr <= b1)
+        if np.any(in_range):
+            out[in_range] = spl(x_arr[in_range])
+        if extrap_small:
+            out[x_arr < b0] = v0
+        return out
+
+    return func
+
+
+def _coerce_interpolator(spec, extrap_small=True):
+    """Turn a callable or ``(theta, values)`` tuple into an interpolator callable."""
+    if callable(spec):
+        return spec
+    theta, values = spec
+    return _make_interp(theta, values, extrap_small=extrap_small)
 
 
 class CovTauTh:
     """
     CovTauTh
 
-    Class to build and compute the covariance matrix of the tau statistics using a theoretical estimate
+    Build and compute the semi-analytical covariance matrix of the tau statistics.
     """
 
     def __init__(
@@ -34,35 +65,53 @@ class CovTauTh:
         **kwargs,
     ):
         """
-        Initalize the CovTauTh class.
-        Galaxy and PSF star catalogs are used to initialize the value of the different shape noise.
+        Initialize CovTauTh from galaxy and PSF star catalogues.
 
         Parameters
         ----------
-        path_gal: str, os.PathLike or table
-            Path to the galaxy catalog, or the already-loaded catalogue
-        path_psf: str, os.PathLike or table
-            Path to the PSF catalog, or the already-loaded catalogue
-        hdu_psf: int
-            HDU of the PSF catalog; unused when ``path_psf`` is a table
-        treecorr_config: dict
-            Configuration of the treecorr catalogs
-        params: dict
-            Parameters of the class
-        use_eta: bool
-            if True, compute the covariance matrix of the tau statistics using the eta statistics. Default is True.
+        path_gal : str, os.PathLike or table
+            Path to the galaxy catalogue, or an already-loaded table.
+        path_psf : str, os.PathLike or table
+            Path to the PSF star catalogue, or an already-loaded table.
+        hdu_psf : int
+            HDU of the PSF catalogue; unused when ``path_psf`` is a table.
+        treecorr_config : dict
+            TreeCorr binning configuration (``nbins``, ``min_sep``, ``max_sep``, ``sep_units``).
+        params : dict, optional
+            Column-name mapping. Uses ``params_default()`` when ``None``.
+        use_eta : bool, optional
+            If ``True`` (default), include ``tau_5`` (size-error) blocks.
+        **kwargs
+            Optional keyword arguments:
+            - ``mask_gal``, ``mask_star`` : boolean masks selecting rows of the catalogues.
+            - ``area`` : float, survey footprint area in deg^2 (overrides mask/pixel estimate).
+            - ``footprint_mask`` : str, os.PathLike, or 1D numpy array, HEALPix footprint mask
+              used to compute footprint area instead of occupied galaxy pixels.
+            - ``footprint_nest`` : bool, whether ``footprint_mask`` is in NESTED ordering
+              (default ``False``).
+            - ``nside`` : int, HEALPix nside for fallback ``get_area`` (default 4096).
+            - ``center_stars`` : bool, mean-subtract star fields ``p``, ``de``, ``q`` before
+              computing variances, shot noise, and ``rho``/``tau`` interpolators (default ``True``).
+            - ``xi_plus``, ``xi_minus`` : callable or ``(theta_arcmin, xi)`` tuple giving the
+              galaxy shear correlation functions (e.g. fiducial theory). When supplied,
+              galaxy-galaxy TreeCorr is skipped so blinded catalogues are never unblinded.
+            - ``extrap_small`` : bool, hold ``rho``/``tau``/``xi`` constant below the smallest
+              measured bin instead of zeroing (default ``True``).
+            - ``num_threads`` : int, TreeCorr thread count (default from ``treecorr_config``).
         """
         self.treecorr_config = treecorr_config
         self.use_eta = use_eta
+        self.center_stars = kwargs.get("center_stars", True)
+        self.extrap_small = kwargs.get("extrap_small", True)
+        self._num_threads = kwargs.get(
+            "num_threads", treecorr_config.get("num_threads", None)
+        )
 
         if params is None:
             self.params_default()
         else:
             self.set_params(params)
 
-        # Load the catalogs
-        # A loaded table (anything but a path) is used as-is; it needs only
-        # column access by name, len, and row selection when a mask is given.
         cat_gal = path_gal
         if isinstance(path_gal, (str, os.PathLike)):
             cat_gal = fits.getdata(path_gal)
@@ -85,21 +134,47 @@ class CovTauTh:
                     "The shape of the mask_gal does not match the shape of the galaxy catalog."
                 )
             cat_gal = cat_gal[mask_gal]
-        nside = kwargs.get("nside", 2**12)
-        self.A = self.get_area(cat_gal, nside) * 60 * 60  # area in arcmin^2
+
+        area_deg2 = kwargs.get("area", None)
+        footprint_mask = kwargs.get("footprint_mask", None)
+        if area_deg2 is not None:
+            self.A = float(area_deg2) * 3600.0  # arcmin^2
+        elif footprint_mask is not None:
+            self.A = (
+                self.get_area_from_mask(
+                    footprint_mask, nest=kwargs.get("footprint_nest", False)
+                )
+                * 3600.0
+            )
+        else:
+            nside = kwargs.get("nside", 2**12)
+            self.A = self.get_area(cat_gal, nside) * 3600.0
+
         self.n_e = self.get_effective_number_density(cat_gal)
+        self.n_star = len(cat_psf[self._params["ra_PSF_col"]]) / self.A
 
         # Create treecorr catalogs
         self.gal, self.psf, self.psf_error, self.size_error = (
             self.create_treecorr_catalog(cat_gal, cat_psf)
         )
 
-        del cat_gal, cat_psf  # Free memory from the galaxy and star catalogs.
+        del cat_gal, cat_psf
 
-        # Compute the shape noise
+        # Galaxy shape noise and star-field zero-lag covariances (per component)
         self.sigma_e = self.compute_shape_noise(self.gal, self.gal)
+        self.sigma_00 = self.compute_shape_noise(self.psf, self.psf)
+        self.sigma_22 = self.compute_shape_noise(self.psf_error, self.psf_error)
+        self.sigma_02 = self.compute_shape_noise(self.psf, self.psf_error)
+        if self.use_eta:
+            self.sigma_55 = self.compute_shape_noise(self.size_error, self.size_error)
+            self.sigma_05 = self.compute_shape_noise(self.psf, self.size_error)
+            self.sigma_25 = self.compute_shape_noise(self.psf_error, self.size_error)
+        else:
+            self.sigma_55 = None
+            self.sigma_05 = None
+            self.sigma_25 = None
 
-        # interpolate rho stats
+        # Interpolate rho stats
         self.rho_0_p_itp = self.build_interpolator(self.psf, self.psf, type="plus")
         self.rho_0_m_itp = self.build_interpolator(self.psf, self.psf, type="minus")
         self.rho_1_p_itp = self.build_interpolator(
@@ -145,7 +220,7 @@ class CovTauTh:
             else None
         )
 
-        # interpolate tau stats
+        # Interpolate tau stats
         self.tau_0_p_itp = self.build_interpolator(self.gal, self.psf, type="plus")
         self.tau_0_m_itp = self.build_interpolator(self.gal, self.psf, type="minus")
         self.tau_2_p_itp = self.build_interpolator(
@@ -165,14 +240,28 @@ class CovTauTh:
             else None
         )
 
-        # interpolate xi plus and minus
-        self.xi_plus_itp = self.build_interpolator(self.gal, self.gal, type="plus")
-        self.xi_minus_itp = self.build_interpolator(self.gal, self.gal, type="minus")
-
         self.rho_stats = kwargs.get("rho_stats", None)
         self.tau_stats = kwargs.get("tau_stats", None)
         self.xi_plus = kwargs.get("xi_plus", None)
         self.xi_minus = kwargs.get("xi_minus", None)
+
+        # Use supplied (blind-safe theory) xi_plus / xi_minus when provided;
+        # only fall back to measuring galaxy-galaxy correlations when omitted.
+        if self.xi_plus is not None:
+            self.xi_plus_itp = _coerce_interpolator(
+                self.xi_plus, extrap_small=self.extrap_small
+            )
+        else:
+            self.xi_plus_itp = self.build_interpolator(self.gal, self.gal, type="plus")
+
+        if self.xi_minus is not None:
+            self.xi_minus_itp = _coerce_interpolator(
+                self.xi_minus, extrap_small=self.extrap_small
+            )
+        else:
+            self.xi_minus_itp = self.build_interpolator(
+                self.gal, self.gal, type="minus"
+            )
 
         dummy_cat = treecorr.Catalog(
             ra=[0], dec=[0], g1=[0], g2=[0], w=[1], ra_units="deg", dec_units="deg"
@@ -181,55 +270,56 @@ class CovTauTh:
         gg.process(dummy_cat, dummy_cat)
         self.bins = gg.meanr
 
+        self._sn_cache = {}
         self.component_dict = {
             "00": {
                 "eb": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
                 "ec": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
                 "bc": {"p": self.rho_0_p_itp, "m": self.rho_0_m_itp},
-                "sigma_bc": None,
+                "sigma_bc": self.sigma_00,
+                "diag_pair": ("00", "00"),
             },
             "22": {
                 "eb": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
                 "ec": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
                 "bc": {"p": self.rho_1_p_itp, "m": self.rho_1_m_itp},
-                "sigma_bc": None,
+                "sigma_bc": self.sigma_22,
+                "diag_pair": ("22", "22"),
             },
             "55": {
                 "eb": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
                 "ec": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
                 "bc": {"p": self.rho_3_p_itp, "m": self.rho_3_m_itp},
-                "sigma_bc": None,
+                "sigma_bc": self.sigma_55,
+                "diag_pair": ("55", "55"),
             },
             "02": {
                 "eb": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
                 "ec": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
                 "bc": {"p": self.rho_2_p_itp, "m": self.rho_2_m_itp},
+                "sigma_bc": self.sigma_02,
+                "diag_pair": ("00", "22"),
             },
             "05": {
                 "eb": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
                 "ec": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
                 "bc": {"p": self.rho_5_p_itp, "m": self.rho_5_m_itp},
+                "sigma_bc": self.sigma_05,
+                "diag_pair": ("00", "55"),
             },
             "25": {
                 "eb": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
                 "ec": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
                 "bc": {"p": self.rho_4_p_itp, "m": self.rho_4_m_itp},
+                "sigma_bc": self.sigma_25,
+                "diag_pair": ("22", "55"),
             },
         }
 
     def params_default(self):
         """
-        Params Default.
-
-        Initialize the parameters of the class with columns name from SPV1.
-        For the treecorr configuration, default parameters are:
-        -coord_units: degree
-        -sep_units: arcmin
-        -theta_min: 0.1
-        -theta_max: 250
-        -n_theta: 20
+        Initialize the column-name parameters with SPV1 defaults.
         """
-
         self._params = {
             "e1_col": "e1",
             "e2_col": "e2",
@@ -253,28 +343,39 @@ class CovTauTh:
         }
 
     def set_params(self, params):
-        """
-        set_params:
-
-        Initialize the parameters to the given configuration. Can also update the current params.
-        """
+        """Set the column-name parameter dictionary."""
         self._params = params
 
-    def get_area(self, cat_gal, nside):
+    @staticmethod
+    def get_area_from_mask(footprint_mask, nest=False):
         """
-        Compute the area of the catalog using the healpy package.
+        Compute the survey footprint area in deg^2 from a HEALPix mask.
 
         Parameters
         ----------
-        cat: numpy.ndarray
-            Catalog of galaxies
-        nside: int
-            Nside of the healpix map
+        footprint_mask : str, os.PathLike or 1D numpy.ndarray
+            Path to a HEALPix mask FITS file or an already-loaded 1D mask array.
+        nest : bool, optional
+            Passed to ``healpy.read_map`` when ``footprint_mask`` is a path.
 
         Returns
         -------
         float
-            Area of the catalog
+            Footprint area in deg^2.
+        """
+        if isinstance(footprint_mask, (str, os.PathLike)):
+            m = hp.read_map(str(footprint_mask), nest=nest)
+        else:
+            m = np.asarray(footprint_mask)
+        nside = hp.npix2nside(len(m))
+        return float(np.sum(m > 0) * hp.nside2pixarea(nside, degrees=True))
+
+    def get_area(self, cat_gal, nside):
+        """
+        Compute the occupied area of the galaxy catalogue in deg^2 using HEALPix.
+
+        For sparse samples (e.g. tomographic bins), prefer passing ``footprint_mask``
+        or ``area`` to ``__init__`` so empty pixels do not bias the area low.
         """
         ra = cat_gal[self._params["ra_col"]]
         dec = cat_gal[self._params["dec_col"]]
@@ -286,7 +387,7 @@ class CovTauTh:
 
         n_map = np.zeros(hp.nside2npix(nside))
 
-        unique_pix, idx, idx_pix = np.unique(
+        unique_pix, _, idx_pix = np.unique(
             pix, return_index=True, return_inverse=True
         )
 
@@ -296,110 +397,99 @@ class CovTauTh:
 
         mask = n_map != 0
 
-        return np.sum(mask) * hp.nside2pixarea(nside, degrees=True)
+        return float(np.sum(mask) * hp.nside2pixarea(nside, degrees=True))
 
     def get_effective_number_density(self, cat_gal):
         """
-        Compute the effective number density of the catalog
-
-        Parameters
-        ----------
-        cat: numpy.ndarray
-            Catalog of galaxies
-
-        Returns
-        -------
-        float
-            Effective number density of the catalog in arcmin-2
+        Compute the effective number density of the galaxy catalogue in arcmin^-2.
         """
-        return (
-            1
-            / (self.A)
-            * (np.sum(cat_gal[self._params["w_col"]])) ** 2
-            / np.sum(cat_gal[self._params["w_col"]] ** 2)
-        )
+        w = cat_gal[self._params["w_col"]]
+        return float((np.sum(w) ** 2 / np.sum(w**2)) / self.A)
 
     def create_treecorr_catalog(self, cat_gal, cat_psf):
         """
-        Create treecorr catalogs from the galaxy and PSF catalogs to compute estimate shape noise in covariance terms.
-        Works only for shapepipe catalogs right now. A config file will be added later
-
-        Parameters
-        ----------
-        cat_gal: numpy.ndarray
-            Galaxy catalog
-        cat_psf: numpy.ndarray
-            PSF catalog
-
-        Returns
-        -------
-        treecorr.Catalog, treecorr.Catalog, treecorr.Catalog, treecorr.Catalog
-            Galaxy catalog, PSF catalog, PSF error catalog, PSF size error catalog
+        Create TreeCorr catalogues for galaxies, PSF model, PSF ellipticity
+        residual, and PSF size residual.
         """
         ra_units = self.treecorr_config.get("ra_units", "deg")
         dec_units = self.treecorr_config.get("dec_units", "deg")
+        w_gal = cat_gal[self._params["w_col"]]
         if isinstance(self._params["R11"], str):
             e1_gal = (
                 cat_gal[self._params["e1_col"]]
-                - np.average(
-                    cat_gal[self._params["e1_col"]],
-                    weights=cat_gal[self._params["w_col"]],
-                )
+                - np.average(cat_gal[self._params["e1_col"]], weights=w_gal)
             ) / np.average(cat_gal[self._params["R11"]])
             e2_gal = (
                 cat_gal[self._params["e2_col"]]
-                - np.average(
-                    cat_gal[self._params["e2_col"]],
-                    weights=cat_gal[self._params["w_col"]],
-                )
+                - np.average(cat_gal[self._params["e2_col"]], weights=w_gal)
             ) / np.average(cat_gal[self._params["R22"]])
         else:
             e1_gal = cat_gal[self._params["e1_col"]] - np.average(
-                cat_gal[self._params["e1_col"]], weights=cat_gal[self._params["w_col"]]
+                cat_gal[self._params["e1_col"]], weights=w_gal
             )
             e2_gal = cat_gal[self._params["e2_col"]] - np.average(
-                cat_gal[self._params["e2_col"]], weights=cat_gal[self._params["w_col"]]
+                cat_gal[self._params["e2_col"]], weights=w_gal
             )
+
         gal = treecorr.Catalog(
             ra=cat_gal[self._params["ra_col"]],
             dec=cat_gal[self._params["dec_col"]],
-            w=cat_gal[self._params["w_col"]],
+            w=w_gal,
             g1=e1_gal,
             g2=e2_gal,
             ra_units=ra_units,
             dec_units=dec_units,
         )
 
+        ra_psf = cat_psf[self._params["ra_PSF_col"]]
+        dec_psf = cat_psf[self._params["dec_PSF_col"]]
+
+        p1 = np.asarray(cat_psf[self._params["e1_PSF_col"]], dtype=float)
+        p2 = np.asarray(cat_psf[self._params["e2_PSF_col"]], dtype=float)
+        de1 = np.asarray(cat_psf[self._params["e1_star_col"]], dtype=float) - p1
+        de2 = np.asarray(cat_psf[self._params["e2_star_col"]], dtype=float) - p2
+
+        if self.use_eta:
+            size_resid = (
+                np.asarray(cat_psf[self._params["star_size"]], dtype=float)
+                - np.asarray(cat_psf[self._params["PSF_size"]], dtype=float)
+            ) / np.asarray(cat_psf[self._params["star_size"]], dtype=float)
+            q1 = np.asarray(cat_psf[self._params["e1_star_col"]], dtype=float) * size_resid
+            q2 = np.asarray(cat_psf[self._params["e2_star_col"]], dtype=float) * size_resid
+
+        if self.center_stars:
+            p1 = p1 - np.mean(p1)
+            p2 = p2 - np.mean(p2)
+            de1 = de1 - np.mean(de1)
+            de2 = de2 - np.mean(de2)
+            if self.use_eta:
+                q1 = q1 - np.mean(q1)
+                q2 = q2 - np.mean(q2)
+
         psf = treecorr.Catalog(
-            ra=cat_psf[self._params["ra_PSF_col"]],
-            dec=cat_psf[self._params["dec_PSF_col"]],
-            g1=cat_psf[self._params["e1_PSF_col"]],
-            g2=cat_psf[self._params["e2_PSF_col"]],
+            ra=ra_psf,
+            dec=dec_psf,
+            g1=p1,
+            g2=p2,
             ra_units=ra_units,
             dec_units=dec_units,
         )
 
         psf_error = treecorr.Catalog(
-            ra=cat_psf[self._params["ra_PSF_col"]],
-            dec=cat_psf[self._params["dec_PSF_col"]],
-            g1=cat_psf[self._params["e1_star_col"]]
-            - cat_psf[self._params["e1_PSF_col"]],
-            g2=cat_psf[self._params["e2_star_col"]]
-            - cat_psf[self._params["e2_PSF_col"]],
+            ra=ra_psf,
+            dec=dec_psf,
+            g1=de1,
+            g2=de2,
             ra_units=ra_units,
             dec_units=dec_units,
         )
 
         if self.use_eta:
-            size_resid = (
-                cat_psf[self._params["star_size"]] - cat_psf[self._params["PSF_size"]]
-            ) / cat_psf[self._params["star_size"]]
-
             size_error = treecorr.Catalog(
-                ra=cat_psf[self._params["ra_PSF_col"]],
-                dec=cat_psf[self._params["dec_PSF_col"]],
-                g1=cat_psf[self._params["e1_star_col"]] * size_resid,
-                g2=cat_psf[self._params["e2_star_col"]] * size_resid,
+                ra=ra_psf,
+                dec=dec_psf,
+                g1=q1,
+                g2=q2,
                 ra_units=ra_units,
                 dec_units=dec_units,
             )
@@ -409,80 +499,56 @@ class CovTauTh:
 
     def compute_shape_noise(self, cat1, cat2):
         """
-        Compute the shape noise between two catalogs
-
-        Parameters
-        ----------
-        cat1: treecorr.Catalog
-            First catalog
-        cat2: treecorr.Catalog
-            Second catalog
-
-        Returns
-        -------
-        float
-            Shape noise between the two catalogs
+        Compute the per-component zero-lag covariance ``0.5 * <g1_1*g1_2 + g2_1*g2_2>``.
         """
-        return 0.5 * np.average(
-            (cat1.g1 * cat2.g1) + (cat1.g2 * cat2.g2), weights=cat1.w * cat2.w
+        w1 = np.ones_like(cat1.g1) if cat1.w is None else cat1.w
+        w2 = np.ones_like(cat2.g1) if cat2.w is None else cat2.w
+        return float(
+            0.5 * np.average((cat1.g1 * cat2.g1) + (cat1.g2 * cat2.g2), weights=w1 * w2)
         )
 
     def build_interpolator(self, cat_1, cat_2, type):
         """
-        Build an interpolator for the given catalogs on a sufficient range.
-        Scipy interpolator will be used between the bins. The function will then return 0 outside
-        this range.
-
-        Parameters
-        ----------
-        cat_1: treecorr.Catalog
-            First catalog to be cross-correlated
-        cat_2: treecorr.Catalog
-            Second catalog to be cross-correlated
-        type: str
-            Type of the function to interpolate ('plus' or 'minus')
-
-        Returns
-        -------
-        callable:
-            Interpolator function
+        Build a linear-spline interpolator for the two-point correlation of
+        ``cat_1`` and ``cat_2`` over ``[0.08', 1000']``.
         """
         assert type in ["plus", "minus"], "The type must be either 'plus' or 'minus'"
 
-        gg = treecorr.GGCorrelation(
-            nbins=30, min_sep=8e-2, max_sep=1e3, sep_units="arcmin"
-        )
+        gg_kwargs = dict(nbins=30, min_sep=8e-2, max_sep=1e3, sep_units="arcmin")
+        if self._num_threads is not None:
+            gg_kwargs["num_threads"] = self._num_threads
+        gg = treecorr.GGCorrelation(**gg_kwargs)
         gg.process(cat_1, cat_2)
-        bins = gg.meanr
-        if type == "plus":
-            values = gg.xip
-        elif type == "minus":
-            values = gg.xim
-        interpolator = interpolate.make_interp_spline(bins, values, k=1)
-
-        def func(x):
-            return np.where(
-                (x >= bins[0]) & (x <= bins[-1]),
-                interpolator(x),
-                np.where(
-                    x < bins[0],
-                    np.zeros_like(
-                        x
-                    ),  # np.where(x < bins[0], np.ones_like(x)*values[0],
-                    np.zeros_like(x),
-                ),
-            )
-
-        return func
+        values = gg.xip if type == "plus" else gg.xim
+        return _make_interp(gg.meanr, values, extrap_small=self.extrap_small)
 
     def build_cov(self, **kwargs):
         """
-        Computes the covariance matrix of the tau statistics using a theoretical estimate
+        Compute the full semi-analytical covariance matrix of the tau statistics.
+
+        Keyword Arguments
+        -----------------
+        compute_minus : bool, optional
+            Include the ``xi_-`` / ``rho_-`` / ``tau_-`` cosmic-variance term (default ``True``).
+        include_cv_tau_plus : bool, optional
+            Include the ``tau_+ * tau_+`` cosmic-variance term (default ``False``, since
+            integrating noisy empirical ``tau_hat^2`` injects spurious variance).
+        include_star_mt : bool, optional
+            Include the star-side mixed term ``sigma_bc / (pi A n_star) * int xi_+``
+            (default ``True``).
+        include_cross_sn : bool, optional
+            Include cross-component shot noise on the off-diagonal blocks ``02``, ``05``, ``25``
+            (default ``True``).
+        nbin_ang : int, optional
+            Angular quadrature points on ``[0, pi]`` (default 129).
+        nbin_rad : int, optional
+            Log-spaced radial quadrature points on ``[0.01', 1000']`` (default 300).
 
         Returns
         -------
         numpy.ndarray
-            Covariance matrix of the tau statistics
+            Covariance matrix of shape ``(3*nbins, 3*nbins)`` when ``use_eta`` is ``True``
+            or ``(2*nbins, 2*nbins)`` otherwise.
         """
         cov_00 = self.compute_00_comp(**kwargs)
         cov_02 = self.compute_02_comp(**kwargs)
@@ -491,189 +557,110 @@ class CovTauTh:
             cov_05 = self.compute_05_comp(**kwargs)
             cov_25 = self.compute_25_comp(**kwargs)
             cov_55 = self.compute_55_comp(**kwargs)
-
-        if self.use_eta:
-            cov = np.block(
+            return np.block(
                 [
                     [cov_00, cov_02, cov_05],
                     [cov_02.T, cov_22, cov_25],
                     [cov_05.T, cov_25.T, cov_55],
                 ]
             )
-        else:
-            cov = np.block([[cov_00, cov_02], [cov_02.T, cov_22]])
+        return np.block([[cov_00, cov_02], [cov_02.T, cov_22]])
+
+    def _compute_comp(self, component, **kwargs):
+        cov = (
+            self.compute_sn(component, **kwargs)
+            + self.compute_mt(component, **kwargs)
+            + self.compute_cv_rho_plus(component, **kwargs)
+        )
+        if kwargs.get("include_cv_tau_plus", False):
+            cov = cov + self.compute_cv_tau_plus(component, **kwargs)
+        if kwargs.get("compute_minus", True):
+            cov = cov + self.compute_cv_minus(component, **kwargs)
+        if component in ("00", "22", "55"):
+            cov = 0.5 * (cov + cov.T)
         return cov
 
     def compute_00_comp(self, **kwargs):
-        """
-        Computes the auto-correlation tau_0/tau_0.
-
-        Returns
-        -------
-        numpy.ndarray
-            Auto-correlation tau_0/tau_0
-        """
-        cov_00 = (
-            self.compute_sn("00", **kwargs)
-            + self.compute_mt("00", **kwargs)
-            + self.compute_cv_rho_plus("00", **kwargs)
-            + self.compute_cv_tau_plus("00", **kwargs)
-        )
-        compute_minus = kwargs.get("compute_minus", True)
-        if compute_minus:
-            cov_00 += self.compute_cv_minus("00", **kwargs)
-        return cov_00
+        """Compute the auto-covariance block for ``tau_0``."""
+        return self._compute_comp("00", **kwargs)
 
     def compute_02_comp(self, **kwargs):
-        """
-        Computes the cross-correlation tau_0/tau_2.
-
-        Returns
-        -------
-        numpy.ndarray
-            Cross-correlation tau_0/tau_2
-        """
-        cov_02 = (
-            self.compute_sn("02", **kwargs)
-            + self.compute_mt("02", **kwargs)
-            + self.compute_cv_rho_plus("02", **kwargs)
-            + self.compute_cv_tau_plus("02", **kwargs)
-        )
-        compute_minus = kwargs.get("compute_minus", True)
-        if compute_minus:
-            cov_02 += self.compute_cv_minus("02", **kwargs)
-        return cov_02
+        """Compute the cross-covariance block for ``(tau_0, tau_2)``."""
+        return self._compute_comp("02", **kwargs)
 
     def compute_05_comp(self, **kwargs):
-        """
-        Computes the cross-correlation tau_0/tau_5.
-
-        Returns
-        -------
-        numpy.ndarray
-            Cross-correlation tau_0/tau_5
-        """
-        cov_05 = (
-            self.compute_sn("05", **kwargs)
-            + self.compute_mt("05", **kwargs)
-            + self.compute_cv_rho_plus("05", **kwargs)
-            + self.compute_cv_tau_plus("05", **kwargs)
-        )
-        compute_minus = kwargs.get("compute_minus", True)
-        if compute_minus:
-            cov_05 += self.compute_cv_minus("05", **kwargs)
-        return cov_05
+        """Compute the cross-covariance block for ``(tau_0, tau_5)``."""
+        return self._compute_comp("05", **kwargs)
 
     def compute_25_comp(self, **kwargs):
-        """
-        Computes the cross-correlation tau_2/tau_5.
-
-        Returns
-        -------
-        numpy.ndarray
-            Cross-correlation tau_2/tau_5
-        """
-        cov_25 = (
-            self.compute_sn("25", **kwargs)
-            + self.compute_mt("25", **kwargs)
-            + self.compute_cv_rho_plus("25", **kwargs)
-            + self.compute_cv_tau_plus("25", **kwargs)
-        )
-        compute_minus = kwargs.get("compute_minus", True)
-        if compute_minus:
-            cov_25 += self.compute_cv_minus("25", **kwargs)
-        return cov_25
+        """Compute the cross-covariance block for ``(tau_2, tau_5)``."""
+        return self._compute_comp("25", **kwargs)
 
     def compute_22_comp(self, **kwargs):
-        """
-        Computes the auto-correlation tau_2/tau_2.
-
-        Returns
-        -------
-        numpy.ndarray
-            Auto-correlation tau_2/tau_2
-        """
-        cov_22 = (
-            self.compute_sn("22", **kwargs)
-            + self.compute_mt("22", **kwargs)
-            + self.compute_cv_rho_plus("22", **kwargs)
-            + self.compute_cv_tau_plus("22", **kwargs)
-        )
-        compute_minus = kwargs.get("compute_minus", True)
-        if compute_minus:
-            cov_22 += self.compute_cv_minus("22", **kwargs)
-        return cov_22
+        """Compute the auto-covariance block for ``tau_2``."""
+        return self._compute_comp("22", **kwargs)
 
     def compute_55_comp(self, **kwargs):
-        """
-        Computes the auto-correlation tau_5/tau_5.
+        """Compute the auto-covariance block for ``tau_5``."""
+        return self._compute_comp("55", **kwargs)
 
-        Returns
-        -------
-        numpy.ndarray
-            Auto-correlation tau_5/tau_5
-        """
-        cov_55 = (
-            self.compute_sn("55", **kwargs)
-            + self.compute_mt("55", **kwargs)
-            + self.compute_cv_rho_plus("55", **kwargs)
-            + self.compute_cv_tau_plus("55", **kwargs)
+    def _compute_diag_sn(self, component):
+        if component in self._sn_cache:
+            return self._sn_cache[component]
+        gg_kwargs = dict(
+            nbins=self.treecorr_config["nbins"],
+            min_sep=self.treecorr_config["min_sep"],
+            max_sep=self.treecorr_config["max_sep"],
+            sep_units=self.treecorr_config["sep_units"],
         )
-        compute_minus = kwargs.get("compute_minus", True)
-        if compute_minus:
-            cov_55 += self.compute_cv_minus("55", **kwargs)
-        return cov_55
+        if self._num_threads is not None:
+            gg_kwargs["num_threads"] = self._num_threads
+        tau = treecorr.GGCorrelation(**gg_kwargs)
+        star_cat = {"00": self.psf, "22": self.psf_error, "55": self.size_error}[
+            component
+        ]
+        tau.process(self.gal, star_cat)
+        n = len(self.bins)
+        sn = tau.cov[:n, :n].copy()
+        self._sn_cache[component] = sn
+        return sn
 
     def compute_sn(self, component, **kwargs):
         """
-        Computes the shot noise component of the covariance matrix for the given component.
+        Compute the shot-noise covariance block for ``component``.
 
-        Parameters
-        ----------
-        component: str
-            Component of the covariance matrix
-
-        Returns
-        -------
-        numpy.ndarray
-            Shot noise component of the covariance matrix
+        For diagonal blocks (``00``, ``22``, ``55``), this is TreeCorr's exact
+        pair-weighted shot noise. For cross blocks (``02``, ``05``, ``25``) on
+        shared star positions, it scales the geometric mean of the diagonal shot
+        noises by the zero-lag star-field correlation coefficient.
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
             % self.component_dict.keys()
         )
 
-        sn = np.zeros((len(self.bins), len(self.bins)))
-        tau = treecorr.GGCorrelation(
-            nbins=self.treecorr_config["nbins"],
-            min_sep=self.treecorr_config["min_sep"],
-            max_sep=self.treecorr_config["max_sep"],
-            sep_units=self.treecorr_config["sep_units"],
-        )
-        if component == "00":
-            tau.process(self.gal, self.psf)
-            sn = tau.cov[: len(self.bins), : len(self.bins)]
-        elif component == "22":
-            tau.process(self.gal, self.psf_error)
-            sn = tau.cov[: len(self.bins), : len(self.bins)]
-        elif component == "55":
-            tau.process(self.gal, self.size_error)
-            sn = tau.cov[: len(self.bins), : len(self.bins)]
-        return sn
+        if component in ("00", "22", "55"):
+            return self._compute_diag_sn(component)
+
+        if not kwargs.get("include_cross_sn", True):
+            return np.zeros((len(self.bins), len(self.bins)))
+
+        ka, kb = self.component_dict[component]["diag_pair"]
+        sn_a = self._compute_diag_sn(ka)
+        sn_b = self._compute_diag_sn(kb)
+        sig_ab = self.component_dict[component]["sigma_bc"]
+        sig_aa = self.component_dict[ka]["sigma_bc"]
+        sig_bb = self.component_dict[kb]["sigma_bc"]
+        denom = np.sqrt(max(sig_aa * sig_bb, 0.0))
+        if denom == 0.0:
+            return np.zeros((len(self.bins), len(self.bins)))
+        corr = sig_ab / denom
+        return corr * np.diag(np.sqrt(np.diag(sn_a) * np.diag(sn_b)))
 
     def compute_mt(self, component, **kwargs):
         """
-        Computes the mixed term component of the covariance matrix for the given component.
-
-        Parameters
-        ----------
-        component: str
-            Component of the covariance matrix
-
-        Returns
-        -------
-        numpy.ndarray
-            Shot noise component of the covariance matrix
+        Compute the mixed-term (galaxy shape noise x rho + star noise x xi_+)
+        covariance block for ``component``.
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
@@ -681,102 +668,72 @@ class CovTauTh:
         )
         correlator_bc = self.component_dict[component]["bc"]
         sigma_bc = self.component_dict[component].get("sigma_bc", None)
-        nbin_ang = kwargs.get("nbin_ang", 20)
+        include_star_mt = kwargs.get("include_star_mt", True)
+        nbin_ang = kwargs.get("nbin_ang", 129)
 
-        mt = np.zeros((len(self.bins), len(self.bins)))
         interpolator_rho = correlator_bc["p"]
-        if sigma_bc is not None:
-            interpolator_xi_plus = self.xi_plus_itp
-        phi = np.linspace(0, np.pi, nbin_ang)
-        for i in range(len(self.bins)):
-            for j in range(len(self.bins)):
-                y = np.sqrt(
-                    self.bins[i] ** 2
-                    + self.bins[j] ** 2
-                    - 2 * self.bins[i] * self.bins[j] * np.cos(phi)
-                )
-                mt[i, j] = (
-                    integrate.simpson(interpolator_rho(y), phi)
-                    * self.sigma_e
-                    / (2 * np.pi * self.A * self.n_e)
-                )
-                if sigma_bc is not None:
-                    mt[i, j] += (
-                        integrate.simpson(interpolator_xi_plus(y), phi)
-                        * sigma_bc
-                        / (2 * np.pi * self.A * self.n_e)
-                    )
+        phi = np.linspace(0.0, np.pi, nbin_ang)
+        bi = self.bins[:, None, None]
+        bj = self.bins[None, :, None]
+        y = np.sqrt(
+            np.maximum(bi**2 + bj**2 - 2.0 * bi * bj * np.cos(phi[None, None, :]), 0.0)
+        )
+
+        mt = (
+            integrate.simpson(interpolator_rho(y), x=phi, axis=-1)
+            * self.sigma_e
+            / (np.pi * self.A * self.n_e)
+        )
+        if include_star_mt and sigma_bc is not None and sigma_bc != 0.0:
+            mt = mt + (
+                integrate.simpson(self.xi_plus_itp(y), x=phi, axis=-1)
+                * sigma_bc
+                / (np.pi * self.A * self.n_star)
+            )
         return mt
+
+    def _radial_grid(self, kwargs):
+        nbin_rad = kwargs.get("nbin_rad", 300)
+        return np.geomspace(1e-2, 1000.0, nbin_rad)
+
+    def _compute_cv_plus(self, f1_itp, f2_itp, **kwargs):
+        nbin_ang = kwargs.get("nbin_ang", 129)
+        phi_angle = np.linspace(0.0, np.pi, nbin_ang)
+        phi_radius = self._radial_grid(kwargs)
+
+        r = phi_radius[None, :, None]
+        b = self.bins[:, None, None]
+        c = np.cos(phi_angle)[None, None, :]
+
+        ym = np.sqrt(np.maximum(r**2 + b**2 - 2.0 * r * b * c, 0.0))
+        yp = np.sqrt(np.maximum(r**2 + b**2 + 2.0 * r * b * c, 0.0))
+
+        I1_m = integrate.simpson(f1_itp(ym), x=phi_angle, axis=-1)
+        I1_p = integrate.simpson(f1_itp(yp), x=phi_angle, axis=-1)
+        I2_m = integrate.simpson(f2_itp(ym), x=phi_angle, axis=-1)
+        I2_p = integrate.simpson(f2_itp(yp), x=phi_angle, axis=-1)
+
+        integrand = (
+            0.5
+            * (I1_m[:, None, :] * I2_p[None, :, :] + I1_p[:, None, :] * I2_m[None, :, :])
+            * phi_radius[None, None, :]
+        )
+        return integrate.simpson(integrand, x=phi_radius, axis=-1) / (np.pi * self.A)
 
     def compute_cv_rho_plus(self, component, **kwargs):
         """
-        Computes the cosmic variance component of the covariance matrix for the given components
-        based on the rho statistics + component.
-
-        Parameters
-        ----------
-        components: str
-            Component of the covariance matrix
-
-        Returns
-        -------
-        numpy.ndarray
-            Cosmic variance component of the covariance matrix
+        Compute the ``xi_+ * rho_+`` cosmic-variance block for ``component``.
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
             % self.component_dict.keys()
         )
         rho = self.component_dict[component]["bc"]
-        nbin_ang = kwargs.get("nbin_ang", 20)
-        nbin_rad = kwargs.get("nbin_rad", 20)
-
-        cv = np.zeros((len(self.bins), len(self.bins)))
-
-        interpolator_xi = self.xi_plus_itp
-        interpolator_rho = rho["p"]
-        phi_angle = np.linspace(0, np.pi, nbin_ang)
-        phi_radius = np.linspace(1e-1, 1000, nbin_rad)
-        for i in range(len(self.bins)):
-            for j in range(len(self.bins)):
-                # Compute i,j term
-                y_m = np.sqrt(
-                    phi_radius[:, None] ** 2
-                    + self.bins[i] ** 2
-                    - 2 * phi_radius[:, None] * self.bins[i] * np.cos(phi_angle)
-                )
-                y_p = np.sqrt(
-                    phi_radius[:, None] ** 2
-                    + self.bins[j] ** 2
-                    + 2 * phi_radius[:, None] * self.bins[j] * np.cos(phi_angle)
-                )
-                int_xi_m = integrate.simpson(interpolator_xi(y_m), phi_angle)
-                int_xi_p = integrate.simpson(interpolator_xi(y_p), phi_angle)
-                int_rho_m = integrate.simpson(interpolator_rho(y_m), phi_angle)
-                int_rho_p = integrate.simpson(interpolator_rho(y_p), phi_angle)
-                radius_val = 0.5 * (
-                    int_xi_m * int_rho_p * phi_radius
-                    + int_xi_p * int_rho_m * phi_radius
-                )
-                cv[i, j] = (
-                    integrate.simpson(radius_val, phi_radius) * 1 / (np.pi * self.A)
-                )
-        return cv
+        return self._compute_cv_plus(self.xi_plus_itp, rho["p"], **kwargs)
 
     def compute_cv_tau_plus(self, component, **kwargs):
         """
-        Computes the cosmic variance component of the covariance matrix for the given components
-        based on the tau statistics + component.
-
-        Parameters
-        ----------
-        components: str
-            Component of the covariance matrix
-
-        Returns
-        -------
-        numpy.ndarray
-            Cosmic variance component of the covariance matrix
+        Compute the ``tau_+ * tau_+`` cosmic-variance block for ``component``.
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
@@ -784,55 +741,14 @@ class CovTauTh:
         )
         tau_b = self.component_dict[component]["eb"]
         tau_c = self.component_dict[component]["ec"]
-        nbin_ang = kwargs.get("nbin_ang", 20)
-        nbin_rad = kwargs.get("nbin_rad", 20)
-
-        cv = np.zeros((len(self.bins), len(self.bins)))
-
-        interpolator_tau_b = tau_b["p"]
-        interpolator_tau_c = tau_c["p"]
-        phi_angle = np.linspace(0, np.pi, nbin_ang)
-        phi_radius = np.linspace(1e-1, 1000, nbin_rad)
-        for i in range(len(self.bins)):
-            for j in range(len(self.bins)):
-                y_m = np.sqrt(
-                    phi_radius[:, None] ** 2
-                    + self.bins[i] ** 2
-                    - 2 * phi_radius[:, None] * self.bins[i] * np.cos(phi_angle)
-                )
-                y_p = np.sqrt(
-                    phi_radius[:, None] ** 2
-                    + self.bins[j] ** 2
-                    + 2 * phi_radius[:, None] * self.bins[j] * np.cos(phi_angle)
-                )
-                int_tau_b_m = integrate.simpson(interpolator_tau_b(y_m), phi_angle)
-                int_tau_b_p = integrate.simpson(interpolator_tau_b(y_p), phi_angle)
-                int_tau_c_m = integrate.simpson(interpolator_tau_c(y_m), phi_angle)
-                int_tau_c_p = integrate.simpson(interpolator_tau_c(y_p), phi_angle)
-                radius_val = (
-                    0.5
-                    * (int_tau_b_m * int_tau_c_p + int_tau_b_p * int_tau_c_m)
-                    * phi_radius
-                )
-                cv[i, j] = (
-                    integrate.simpson(radius_val, phi_radius) * 1 / (np.pi * self.A)
-                )
-        return cv
+        return self._compute_cv_plus(tau_b["p"], tau_c["p"], **kwargs)
 
     def compute_cv_minus(self, component, **kwargs):
         """
-        Computes the cosmic variance component of the covariance matrix for the given components
-        based on the rho statistics - component and tau statistics - component together.
+        Compute the ``xi_- * rho_- + tau_- * tau_-`` cosmic-variance block for ``component``.
 
-        Parameters
-        ----------
-        components: str
-            Component of the covariance matrix
-
-        Returns
-        -------
-        numpy.ndarray
-            Cosmic variance component of the covariance matrix
+        Uses rotational invariance of the outer ``varphi`` integral (exact factor ``2*pi``
+        at ``varphi = 0``).
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
@@ -841,84 +757,51 @@ class CovTauTh:
         tau_b = self.component_dict[component]["eb"]
         tau_c = self.component_dict[component]["ec"]
         rho = self.component_dict[component]["bc"]
-        nbin_ang = kwargs.get("nbin_ang", 20)
-        nbin_rad = kwargs.get("nbin_rad", 20)
+        nbin_ang = kwargs.get("nbin_ang", 129)
+        phi_angle = np.linspace(0.0, 2.0 * np.pi, nbin_ang)
+        phi_radius = self._radial_grid(kwargs)
 
-        cv = np.zeros((len(self.bins), len(self.bins)))
-        interpolator_tau_b = tau_b["m"]
-        interpolator_tau_c = tau_c["m"]
-        interpolator_rho = rho["m"]
-        interpolator_xi = self.xi_minus_itp
-        phi_angle = np.linspace(0, 2 * np.pi, nbin_ang)
-        phi_radius = np.linspace(1e-1, 1000, nbin_rad)
-        for i in range(len(self.bins)):
-            for j in range(len(self.bins)):
-                phi_r_mesh, phi_varphi_mesh = np.meshgrid(
-                    phi_radius, phi_angle, indexing="ij"
-                )
+        r = phi_radius[None, :, None]
+        b = self.bins[:, None, None]
+        c = np.cos(phi_angle)[None, None, :]
+        s = np.sin(phi_angle)[None, None, :]
 
-                # Compute psi_a and psi_b in a vectorized manner
-                psi_a_x = (phi_r_mesh * np.cos(phi_varphi_mesh))[
-                    :, :, None
-                ] - self.bins[i] * np.cos(phi_angle)
-                psi_a_y = (phi_r_mesh * np.sin(phi_varphi_mesh))[
-                    :, :, None
-                ] - self.bins[i] * np.sin(phi_angle)
-                psi_b_x = (phi_r_mesh * np.cos(phi_varphi_mesh))[
-                    :, :, None
-                ] + self.bins[j] * np.cos(phi_angle)
-                psi_b_y = (phi_r_mesh * np.sin(phi_varphi_mesh))[
-                    :, :, None
-                ] + self.bins[j] * np.sin(phi_angle)
+        ax, ay = r - b * c, -b * s
+        bx, by = r + b * c, +b * s
+        na = np.sqrt(ax**2 + ay**2)
+        pa = np.arctan2(ay, ax)
+        nb = np.sqrt(bx**2 + by**2)
+        pb = np.arctan2(by, bx)
 
-                # Compute norms and polar angles
-                norm_a = np.sqrt(psi_a_x**2 + psi_a_y**2)
-                polar_a = np.arctan2(psi_a_y, psi_a_x)
-                norm_b = np.sqrt(psi_b_x**2 + psi_b_y**2)
-                polar_b = np.arctan2(psi_b_y, psi_b_x)
+        c4a, s4a = np.cos(4.0 * pa), np.sin(4.0 * pa)
+        c4b, s4b = np.cos(4.0 * pb), np.sin(4.0 * pb)
 
-                # Compute integrals using vectorized operations
-                int_tau_b_cos = integrate.simpson(
-                    interpolator_tau_b(norm_a) * np.cos(4 * polar_a), phi_angle, axis=2
-                )
-                int_tau_c_cos = integrate.simpson(
-                    interpolator_tau_c(norm_b) * np.cos(4 * polar_b), phi_angle, axis=2
-                )
-                int_tau_b_sin = integrate.simpson(
-                    interpolator_tau_b(norm_a) * np.sin(4 * polar_a), phi_angle, axis=2
-                )
-                int_tau_c_sin = integrate.simpson(
-                    interpolator_tau_c(norm_b) * np.sin(4 * polar_b), phi_angle, axis=2
-                )
-                int_xi_cos = integrate.simpson(
-                    interpolator_xi(norm_a) * np.cos(4 * polar_a), phi_angle, axis=2
-                )
-                int_rho_cos = integrate.simpson(
-                    interpolator_rho(norm_b) * np.cos(4 * polar_b), phi_angle, axis=2
-                )
-                int_xi_sin = integrate.simpson(
-                    interpolator_xi(norm_a) * np.sin(4 * polar_a), phi_angle, axis=2
-                )
-                int_rho_sin = integrate.simpson(
-                    interpolator_rho(norm_b) * np.sin(4 * polar_b), phi_angle, axis=2
-                )
+        tb_c = integrate.simpson(tau_b["m"](na) * c4a, x=phi_angle, axis=-1)
+        tb_s = integrate.simpson(tau_b["m"](na) * s4a, x=phi_angle, axis=-1)
+        tc_c = integrate.simpson(tau_c["m"](nb) * c4b, x=phi_angle, axis=-1)
+        tc_s = integrate.simpson(tau_c["m"](nb) * s4b, x=phi_angle, axis=-1)
 
-                # Compute int_angle in a vectorized manner
-                int_angle = (
-                    int_tau_b_cos * int_tau_c_cos
-                    + int_tau_b_sin * int_tau_c_sin
-                    + int_xi_cos * int_rho_cos
-                    + int_xi_sin * int_rho_sin
-                )
+        xi_c = integrate.simpson(self.xi_minus_itp(na) * c4a, x=phi_angle, axis=-1)
+        xi_s = integrate.simpson(self.xi_minus_itp(na) * s4a, x=phi_angle, axis=-1)
+        rh_c = integrate.simpson(rho["m"](nb) * c4b, x=phi_angle, axis=-1)
+        rh_s = integrate.simpson(rho["m"](nb) * s4b, x=phi_angle, axis=-1)
 
-                # Integrate int_angle over phi_angle for each phi_radius
-                int_varphi = integrate.simpson(int_angle, phi_angle, axis=1)
-
-                # Compute radius_val in a vectorized manner
-                radius_val = int_varphi * phi_radius
-                cv[i, j] = (
-                    integrate.simpson(radius_val, phi_radius)
-                    * 1
-                    / (2 * (2 * np.pi) ** 2 * self.A)
-                )
-        return cv
+        ang = (
+            0.5
+            * (
+                tb_c[:, None, :] * tc_c[None, :, :]
+                + tc_c[:, None, :] * tb_c[None, :, :]
+                + tb_s[:, None, :] * tc_s[None, :, :]
+                + tc_s[:, None, :] * tb_s[None, :, :]
+            )
+            + 0.5
+            * (
+                xi_c[:, None, :] * rh_c[None, :, :]
+                + rh_c[:, None, :] * xi_c[None, :, :]
+                + xi_s[:, None, :] * rh_s[None, :, :]
+                + rh_s[:, None, :] * xi_s[None, :, :]
+            )
+        )
+        return integrate.simpson(
+            ang * phi_radius[None, None, :], x=phi_radius, axis=-1
+        ) / (4.0 * np.pi * self.A)
