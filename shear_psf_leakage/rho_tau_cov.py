@@ -93,8 +93,12 @@ class CovTauTh:
             - ``center_stars`` : bool, mean-subtract star fields ``p``, ``de``, ``q`` before
               computing variances, shot noise, and ``rho``/``tau`` interpolators (default ``True``).
             - ``xi_plus``, ``xi_minus`` : callable or ``(theta_arcmin, xi)`` tuple giving the
-              galaxy shear correlation functions (e.g. fiducial theory). When supplied,
-              galaxy-galaxy TreeCorr is skipped so blinded catalogues are never unblinded.
+              galaxy shear correlation functions (e.g. fiducial theory). Required by default
+              so blinded catalogues are never correlated galaxy-galaxy; pass
+              ``allow_galaxy_gg=True`` to opt into measuring ``xi_pm`` directly on unblinded
+              or mock catalogues.
+            - ``allow_galaxy_gg`` : bool, opt into running galaxy-galaxy TreeCorr when
+              ``xi_plus`` or ``xi_minus`` is omitted (default ``False``).
             - ``extrap_small`` : bool, hold ``rho``/``tau``/``xi`` constant below the smallest
               measured bin instead of zeroing (default ``True``).
             - ``num_threads`` : int, TreeCorr thread count (default from ``treecorr_config``).
@@ -244,9 +248,17 @@ class CovTauTh:
         self.tau_stats = kwargs.get("tau_stats", None)
         self.xi_plus = kwargs.get("xi_plus", None)
         self.xi_minus = kwargs.get("xi_minus", None)
+        self.allow_galaxy_gg = bool(kwargs.get("allow_galaxy_gg", False))
 
-        # Use supplied (blind-safe theory) xi_plus / xi_minus when provided;
-        # only fall back to measuring galaxy-galaxy correlations when omitted.
+        # Blind-safe by default: require precomputed/theory xi_plus and xi_minus unless
+        # allow_galaxy_gg=True is explicitly requested on an unblinded or mock catalogue.
+        if (self.xi_plus is None or self.xi_minus is None) and not self.allow_galaxy_gg:
+            raise ValueError(
+                "CovTauTh refuses to run galaxy-galaxy TreeCorr by default to protect "
+                "blinded catalogues. Supply precomputed/theory xi_plus and xi_minus, "
+                "or pass allow_galaxy_gg=True explicitly for unblinded/mock catalogues."
+            )
+
         if self.xi_plus is not None:
             self.xi_plus_itp = _coerce_interpolator(
                 self.xi_plus, extrap_small=self.extrap_small

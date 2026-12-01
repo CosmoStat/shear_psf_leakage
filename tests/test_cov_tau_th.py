@@ -85,6 +85,15 @@ def test_area_from_footprint_mask_beats_sparse_pixels():
     assert np.isclose(cov_mask.n_star, 100 / cov_mask.A, rtol=1e-12)
 
 
+def test_blind_safe_default_refuses_omitted_xi_pm():
+    cat_gal, cat_psf = _synthetic_catalogues(n_gal=60, n_star=60)
+    with pytest.raises(ValueError, match="blinded catalogues"):
+        CovTauTh(cat_gal, cat_psf, 1, TC_CFG, area=4.0)
+    # Opting in explicitly works on synthetic/unblinded catalogues
+    cov = CovTauTh(cat_gal, cat_psf, 1, TC_CFG, area=4.0, allow_galaxy_gg=True)
+    assert cov.xi_plus_itp is not None and cov.xi_minus_itp is not None
+
+
 def test_blind_safe_skips_galaxy_galaxy_treecorr():
     cat_gal, cat_psf = _synthetic_catalogues(n_gal=100, n_star=100)
     theta = np.geomspace(0.05, 500.0, 50)
