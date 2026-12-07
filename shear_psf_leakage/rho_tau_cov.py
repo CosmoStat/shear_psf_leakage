@@ -91,7 +91,8 @@ class CovTauTh:
               (default ``False``).
             - ``nside`` : int, HEALPix nside for fallback ``get_area`` (default 4096).
             - ``center_stars`` : bool, mean-subtract star fields ``p``, ``de``, ``q`` before
-              computing variances, shot noise, and ``rho``/``tau`` interpolators (default ``True``).
+              computing variances, shot noise, and ``rho``/``tau`` interpolators
+              (default ``False``, matching ``TauStat``'s uncentred star fields).
             - ``xi_plus``, ``xi_minus`` : callable or ``(theta_arcmin, xi)`` tuple giving the
               galaxy shear correlation functions (e.g. fiducial theory). Required by default
               so blinded catalogues are never correlated galaxy-galaxy; pass
@@ -105,7 +106,7 @@ class CovTauTh:
         """
         self.treecorr_config = treecorr_config
         self.use_eta = use_eta
-        self.center_stars = kwargs.get("center_stars", True)
+        self.center_stars = bool(kwargs.get("center_stars", False))
         self.extrap_small = kwargs.get("extrap_small", True)
         self._num_threads = kwargs.get(
             "num_threads", treecorr_config.get("num_threads", None)

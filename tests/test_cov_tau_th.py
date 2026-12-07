@@ -181,8 +181,17 @@ def test_cross_shot_noise_and_symmetry():
     assert np.allclose(full, full.T, rtol=1e-10, atol=1e-15)
 
 
-def test_star_centring_removes_mean():
+def test_star_centring_default_uncentred_and_opt_in_removes_mean():
     cat_gal, cat_psf = _synthetic_catalogues(n_gal=100, n_star=200, add_star_mean=True)
+    cov_default = CovTauTh(
+        cat_gal,
+        cat_psf,
+        1,
+        TC_CFG,
+        area=4.0,
+        xi_plus=lambda x: np.zeros_like(x, dtype=float),
+        xi_minus=lambda x: np.zeros_like(x, dtype=float),
+    )
     cov_cen = CovTauTh(
         cat_gal,
         cat_psf,
@@ -203,6 +212,9 @@ def test_star_centring_removes_mean():
         xi_plus=lambda x: np.zeros_like(x, dtype=float),
         xi_minus=lambda x: np.zeros_like(x, dtype=float),
     )
+    assert cov_default.center_stars is False
+    assert np.isclose(cov_default.sigma_00, cov_raw.sigma_00, rtol=1e-14)
+    assert np.isclose(np.mean(cov_default.psf.g1), np.mean(cov_raw.psf.g1), rtol=1e-14)
     assert np.isclose(np.mean(cov_cen.psf.g1), 0.0, atol=1e-14)
     assert np.isclose(np.mean(cov_cen.psf_error.g1), 0.0, atol=1e-14)
     assert np.isclose(np.mean(cov_cen.size_error.g1), 0.0, atol=1e-14)
