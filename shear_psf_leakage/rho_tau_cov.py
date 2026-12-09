@@ -691,10 +691,20 @@ class CovTauTh:
             ((a, d), (b, c)),
             ((b, c), (a, d)),
         ):
+            if (x1 == "g") != (x2 == "g") or (x1 != "g" and not include_star_mt):
+                continue
             noise = self._noise(x1, x2, include_star_mt)
-            if noise != 0.0:
-                xi = self._corr_of(u1, u2, theta).p
-                mt = mt + integrate.simpson(xi(y), x=phi, axis=-1) * noise / (np.pi * self.A)
+            corr_u = self._corr_of(u1, u2, theta)
+            term = integrate.simpson(corr_u.p(y), x=phi, axis=-1) * noise
+            # A constant star-field mean does not fluctuate: remove the mean-times-mean
+            # part of the star-side mixed term.
+            if x1 != "g":
+                floor_x = self._corr[_key(x1, x2)].floor
+                if floor_x != 0.0 and corr_u.floor != 0.0:
+                    term = term - integrate.simpson(corr_u.const(y), x=phi, axis=-1) * (
+                        0.5 * floor_x / self.n_star
+                    )
+            mt = mt + term / (np.pi * self.A)
         return mt
 
     def _cv_pairs(self, stat1, stat2, theta, measured_tau_squared):
@@ -807,11 +817,11 @@ class CovTauTh:
         ``Cov(rho, tau)`` and ``Cov(tau, tau)``.
 
         The cosmic-variance terms of the ``rho`` blocks integrate the measured star
-        correlations out to 1000 arcmin. For a star field with a large mean or a
-        correlation that has not decayed by then (the PSF ellipticity), they are
-        poorly determined, and a ``rho`` variance can even come out negative. The
-        leakage fit does not depend on them: in ``tau - rho @ theta`` the terms the
-        statistics share cancel, and ``residual_cov_terms`` contains none of them.
+        correlations out to 1000 arcmin. For a star field whose correlation has not
+        decayed by then (the PSF ellipticity), those terms depend on the large-scale
+        cutoff. The leakage fit does not depend on them: in ``tau - rho @ theta``
+        the terms the statistics share cancel, and ``residual_cov_terms`` contains
+        none of them.
 
         Parameters
         ----------
@@ -886,19 +896,32 @@ class CovTauTh:
         y = np.sqrt(
             np.maximum(bi**2 + bj**2 - 2.0 * bi * bj * np.cos(phi[None, None, :]), 0.0)
         )
+        include_star_mt = kwargs.get("include_star_mt", True)
         unit = self._shot_noise_unit("ss")
         s = lambda a, b: self._sigma_cen[_key(a, b)]  # noqa: E731
         w = np.zeros((nf, nf, nf * n, nf * n))
         for ic, c in enumerate(self.fields):
             for jc, cp in enumerate(self.fields):
-                rho_int = integrate.simpson(self._corr[_key(c, cp)].p(y), x=phi, axis=-1)
+                corr_c = self._corr[_key(c, cp)]
+                rho_int = integrate.simpson(corr_c.p(y), x=phi, axis=-1)
+                const_int = (
+                    integrate.simpson(corr_c.const(y), x=phi, axis=-1)
+                    if corr_c.floor != 0.0
+                    else 0.0
+                )
                 for ib, b in enumerate(self.fields):
                     for jb, bp in enumerate(self.fields):
                         if b not in noisy or bp not in noisy:
                             continue
-                        w[ib, jb, ic * n : (ic + 1) * n, jc * n : (jc + 1) * n] = rho_int * self._noise(
-                            b, bp
-                        ) / (np.pi * self.A) + np.diag(
+                        if include_star_mt:
+                            mt_w = rho_int * self._noise(b, bp, include_star_mt)
+                            floor_b = self._corr[_key(b, bp)].floor
+                            if floor_b != 0.0 and corr_c.floor != 0.0:
+                                mt_w = mt_w - const_int * (0.5 * floor_b / self.n_star)
+                            mt_w = mt_w / (np.pi * self.A)
+                        else:
+                            mt_w = 0.0
+                        w[ib, jb, ic * n : (ic + 1) * n, jc * n : (jc + 1) * n] = mt_w + np.diag(
                             unit
                             * (
                                 s(b, bp) * s(c, cp)

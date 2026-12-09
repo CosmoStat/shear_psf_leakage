@@ -139,15 +139,39 @@ def test_fit_leakage_removes_the_attenuation_of_noisy_templates():
     assert np.allclose(fixed["cov"], np.linalg.inv(x.T @ np.linalg.solve(v0, x)), rtol=1e-5)
 
 
-def test_a_constant_correlation_has_no_cosmic_variance():
-    # A star field that is only its mean: xi_+ is the floor wherever it is measured,
-    # so the cosmic-variance term of its auto-correlation vanishes.
+def test_a_constant_star_field_has_zero_rho_and_template_covariance():
+    # A star field that is only its constant mean does not fluctuate: shot noise,
+    # mixed term, cosmic variance and template noise W[0, 0] all vanish.
     cov = _cov()
     r = np.geomspace(0.08, 850.0, 30)
-    const = _make_interp(r, np.full(30, 2e-4))
+    floor = 2e-4
+    const = _make_interp(r, np.full(30, floor))
     zero = _make_interp(r, np.zeros(30))
     stat = ("0", "0")
+    cov._sigma[stat] = 0.5 * floor
+    cov._sigma_cen[stat] = 0.0
     cov._corr[stat] = _Corr(const, zero)
-    product = cov._cv(stat, stat, compute_minus=False, **QUAD)
-    cov._corr[stat] = _Corr(const, zero, floor=2e-4)
-    assert np.max(np.abs(cov._cv(stat, stat, compute_minus=False, **QUAD))) < 1e-12 * np.max(product)
+    raw_cv = cov._cv(stat, stat, compute_minus=False, **QUAD)
+    raw_mt = cov._mt(stat, stat, **QUAD)
+    cov._corr[stat] = _Corr(const, zero, floor=floor)
+    assert np.max(np.abs(cov._cv(stat, stat, compute_minus=False, **QUAD))) < 1e-12 * np.max(raw_cv)
+    assert np.max(np.abs(cov._mt(stat, stat, **QUAD))) < 1e-12 * np.max(raw_mt)
+    assert np.max(np.abs(cov.cov_block(stat, stat, compute_minus=False, **QUAD))) < 1e-12 * np.max(
+        raw_cv + raw_mt
+    )
+    _, w = cov.residual_cov_terms(noisy_templates=("0",), compute_minus=False, **QUAD)
+    n = TC_CFG["nbins"]
+    assert np.max(np.abs(w[0, 0, :n, :n])) < 1e-12 * np.max(raw_mt)
+
+
+def test_residual_cov_respects_include_star_mt_false():
+    theta = np.array([0.03, 1.4, -0.8])
+    cov = _cov(center_stars=False)
+    n = TC_CFG["nbins"]
+    joint = cov.build_joint_cov(theta, include_star_mt=False, **QUAD)
+    b = np.einsum("i,iab->ab", theta, cov.rho_design())
+    c_rr, c_rt, c_tt = joint[: 6 * n, : 6 * n], joint[: 6 * n, 6 * n :], joint[6 * n :, 6 * n :]
+    contracted = c_tt - b @ c_rt - c_rt.T @ b.T + b @ c_rr @ b.T
+    closed = cov.build_residual_cov(theta, include_star_mt=False, **QUAD)
+    scale = np.sqrt(np.outer(np.diag(closed), np.diag(closed)))
+    assert np.max(np.abs(contracted - closed) / scale) < 1e-8
