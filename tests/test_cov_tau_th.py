@@ -85,12 +85,32 @@ def test_area_from_footprint_mask_beats_sparse_pixels():
     assert np.isclose(cov_mask.n_star, 100 / cov_mask.A, rtol=1e-12)
 
 
+def test_area_from_footprint_mask_fractional_and_native_ordering(tmp_path):
+    nside = 16
+    pixarea = hp.nside2pixarea(nside, degrees=True)
+    # Fractional [0, 1] mask with hp.UNSEEN (negative) pixels ignored
+    frac = np.full(hp.nside2npix(nside), hp.UNSEEN, dtype=np.float64)
+    frac[:10] = 0.5
+    frac[10:15] = 1.0
+    assert np.isclose(
+        CovTauTh.get_area_from_mask(frac), (10 * 0.5 + 5 * 1.0) * pixarea, rtol=1e-12
+    )
+    # Binary uint8 NESTED FITS file read natively without passing nest=True
+    nest_mask = np.zeros(hp.nside2npix(nside), dtype=np.uint8)
+    nest_mask[:12] = 1
+    nest_path = tmp_path / "mask_nest.fits"
+    hp.write_map(str(nest_path), nest_mask, nest=True, dtype=np.uint8, overwrite=True)
+    assert np.isclose(
+        CovTauTh.get_area_from_mask(nest_path), 12 * pixarea, rtol=1e-12
+    )
+
+
 def test_blind_safe_default_refuses_omitted_xi_pm():
     cat_gal, cat_psf = _synthetic_catalogues(n_gal=60, n_star=60)
     with pytest.raises(ValueError, match="blinded catalogues"):
         CovTauTh(cat_gal, cat_psf, 1, TC_CFG, area=4.0)
     # Opting in explicitly works on synthetic/unblinded catalogues
-    cov = CovTauTh(cat_gal, cat_psf, 1, TC_CFG, area=4.0, allow_galaxy_gg=True)
+    cov = CovTauTh(cat_gal, cat_psf, 1, TC_CFG, area=4.0, use_data_xi_pm=True)
     assert cov.xi_plus_itp is not None and cov.xi_minus_itp is not None
 
 
