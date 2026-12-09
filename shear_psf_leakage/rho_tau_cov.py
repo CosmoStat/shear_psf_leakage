@@ -518,8 +518,9 @@ class CovTauTh:
 
     def build_interpolator(self, cat_1, cat_2, type):
         """
-        Build a linear-spline interpolator for the two-point correlation of
-        ``cat_1`` and ``cat_2`` over ``[0.08', 1000']``.
+        Build a piecewise-linear interpolator for the two-point correlation of
+        ``cat_1`` and ``cat_2`` over ``[0.08', 1000']`` (cached per catalogue pair
+        so ``plus`` and ``minus`` share a single TreeCorr pass).
         """
         assert type in ["plus", "minus"], "The type must be either 'plus' or 'minus'"
 
