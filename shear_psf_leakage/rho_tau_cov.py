@@ -790,6 +790,13 @@ class CovTauTh:
         angular bins. The three kinds of block are ``Cov(rho, rho)``,
         ``Cov(rho, tau)`` and ``Cov(tau, tau)``.
 
+        The cosmic-variance terms of the ``rho`` blocks integrate the measured star
+        correlations out to 1000 arcmin. For a star field with a large mean or a
+        correlation that has not decayed by then (the PSF ellipticity), they are
+        poorly determined, and a ``rho`` variance can even come out negative. The
+        leakage fit does not depend on them: in ``tau - rho @ theta`` the terms the
+        statistics share cancel, and ``residual_cov_terms`` contains none of them.
+
         Parameters
         ----------
         theta : array_like, optional
