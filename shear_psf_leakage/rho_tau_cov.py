@@ -32,10 +32,18 @@ def _key(a, b):
 
 
 class _Corr:
-    """xi_+ and xi_- of a field pair, with the constant floor of xi_+ from the field means."""
+    """xi_+ and xi_- of a field pair, with the constant floor of xi_+ from the field means.
 
-    def __init__(self, plus, minus, floor=0.0):
+    ``const`` is that floor as a function of separation: the constant, over the
+    separations where the xi_+ interpolator is defined.
+    """
+
+    def __init__(self, plus, minus, floor=0.0, const=None):
         self.p, self.m, self.floor = plus, minus, floor
+        if const is None:
+            support = getattr(plus, "support", lambda x: np.ones_like(np.asarray(x, dtype=float)))
+            const = lambda x: floor * support(x)  # noqa: E731
+        self.const = const
 
     @staticmethod
     def combine(terms):
@@ -44,6 +52,7 @@ class _Corr:
             lambda x: sum(c * f.p(x) for c, f in terms),
             lambda x: sum(c * f.m(x) for c, f in terms),
             sum(c * f.floor for c, f in terms),
+            lambda x: sum(c * f.const(x) for c, f in terms),
         )
 
 
@@ -68,6 +77,11 @@ def _make_interp(bins, values, extrap_small=True):
             out[x_arr < b0] = v0
         return out
 
+    def support(x):
+        x_arr = np.asarray(x, dtype=float)
+        return ((x_arr <= b1) & ((x_arr >= b0) | extrap_small)).astype(float)
+
+    func.support = support
     return func
 
 
@@ -703,13 +717,15 @@ class CovTauTh:
         """Cosmic-variance term, xi_+ and (unless ``compute_minus`` is false) xi_- parts."""
         n = len(self.bins)
         cv = np.zeros((n, n))
-        r = self._radial_grid(kwargs)
         for f1, f2 in self._cv_pairs(stat1, stat2, theta, kwargs.get("include_cv_tau_plus", False)):
             # The product is symmetric in the two angular bins; the quadrature is not.
             product = self._compute_cv_plus(f1.p, f2.p, **kwargs)
             cv = cv + 0.5 * (product + product.T)
-            # A constant does not fluctuate: remove the floor-times-floor part.
-            cv = cv - np.pi * f1.floor * f2.floor * integrate.simpson(r, x=r) / self.A
+            # A constant does not fluctuate: remove the floor-times-floor part of the
+            # same quadrature.
+            if f1.floor != 0.0 and f2.floor != 0.0:
+                floors = self._compute_cv_plus(f1.const, f2.const, **kwargs)
+                cv = cv - 0.5 * (floors + floors.T)
         if kwargs.get("compute_minus", True):
             for f1, f2 in self._cv_pairs(stat1, stat2, theta, kwargs.get("include_cv_tau_minus", True)):
                 cv = cv + self._compute_cv_minus(f1.m, f2.m, **kwargs)

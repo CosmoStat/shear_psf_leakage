@@ -3,7 +3,7 @@
 import numpy as np
 import treecorr
 
-from shear_psf_leakage.rho_tau_cov import CovTauTh, fit_leakage, residual_cov
+from shear_psf_leakage.rho_tau_cov import CovTauTh, _Corr, _make_interp, fit_leakage, residual_cov
 
 from .test_cov_tau_th import TC_CFG, _synthetic_catalogues
 
@@ -137,3 +137,17 @@ def test_fit_leakage_removes_the_attenuation_of_noisy_templates():
     fixed = fit_leakage(x, y, v0)
     assert np.allclose(fixed["theta"], fixed["theta_gls"], rtol=1e-8)
     assert np.allclose(fixed["cov"], np.linalg.inv(x.T @ np.linalg.solve(v0, x)), rtol=1e-5)
+
+
+def test_a_constant_correlation_has_no_cosmic_variance():
+    # A star field that is only its mean: xi_+ is the floor wherever it is measured,
+    # so the cosmic-variance term of its auto-correlation vanishes.
+    cov = _cov()
+    r = np.geomspace(0.08, 850.0, 30)
+    const = _make_interp(r, np.full(30, 2e-4))
+    zero = _make_interp(r, np.zeros(30))
+    stat = ("0", "0")
+    cov._corr[stat] = _Corr(const, zero)
+    product = cov._cv(stat, stat, compute_minus=False, **QUAD)
+    cov._corr[stat] = _Corr(const, zero, floor=2e-4)
+    assert np.max(np.abs(cov._cv(stat, stat, compute_minus=False, **QUAD))) < 1e-12 * np.max(product)
