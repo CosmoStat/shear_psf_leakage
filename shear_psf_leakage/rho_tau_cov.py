@@ -1,7 +1,18 @@
 """
-This module computes a semi-analytical estimate of the covariance matrix of the
-tau statistics used to propagate PSF systematics into weak-lensing two-point
-correlations.
+Semi-analytical Gaussian covariance of the tau statistics used to propagate
+PSF systematics into weak-lensing two-point correlations.
+
+The three PSF star fields are:
+- ``"0"``: PSF model ellipticity ``p``, paired with galaxies in ``tau_0 = <e_gal, p>``
+- ``"2"``: PSF ellipticity residual ``de = e_star - p``, in ``tau_2 = <e_gal, de>``
+- ``"5"``: PSF size-residual spin-2 field ``q = e_star * (T_star - T_PSF) / T_star``,
+  in ``tau_5 = <e_gal, q>``
+
+Covariance blocks are indexed by pairs of these labels: ``"00"``, ``"22"``, ``"55"``
+for the auto-covariances of ``tau_0``, ``tau_2``, ``tau_5``, and ``"02"``, ``"05"``,
+``"25"`` for the cross-covariances ``Cov(tau_0, tau_2)``, ``Cov(tau_0, tau_5)``,
+and ``Cov(tau_2, tau_5)``.
+
 Author: Sacha Guerrini
 """
 
@@ -10,33 +21,22 @@ import os
 import healpy as hp
 import numpy as np
 import scipy.integrate as integrate
-import scipy.interpolate as interpolate
 import treecorr
 from astropy.io import fits
 
 
 def _make_interp(bins, values, extrap_small=True):
-    """Build a linear spline over ``bins`` with optional constant small-scale extrapolation."""
+    """Build a piecewise-linear interpolator over ``bins``.
+
+    Holds ``values[0]`` below ``min(bins)`` when ``extrap_small=True`` (else
+    ``0``), and returns ``0`` above ``max(bins)``.
+    """
     bins = np.asarray(bins, dtype=float)
     values = np.asarray(values, dtype=float)
     order = np.argsort(bins)
-    bins = bins[order]
-    values = values[order]
-    spl = interpolate.make_interp_spline(bins, values, k=1)
-    b0, b1 = float(bins[0]), float(bins[-1])
-    v0 = float(values[0])
-
-    def func(x):
-        x_arr = np.asarray(x, dtype=float)
-        out = np.zeros_like(x_arr)
-        in_range = (x_arr >= b0) & (x_arr <= b1)
-        if np.any(in_range):
-            out[in_range] = spl(x_arr[in_range])
-        if extrap_small:
-            out[x_arr < b0] = v0
-        return out
-
-    return func
+    bins, values = bins[order], values[order]
+    left = float(values[0]) if extrap_small else 0.0
+    return lambda x: np.interp(x, bins, values, left=left, right=0.0)
 
 
 def _coerce_interpolator(spec, extrap_small=True):
@@ -87,8 +87,9 @@ class CovTauTh:
             - ``area`` : float, survey footprint area in deg^2 (overrides mask/pixel estimate).
             - ``footprint_mask`` : str, os.PathLike, or 1D numpy array, HEALPix footprint mask
               used to compute footprint area instead of occupied galaxy pixels.
-            - ``footprint_nest`` : bool, whether ``footprint_mask`` is in NESTED ordering
-              (default ``False``).
+            - ``footprint_nest`` : bool or None, ordering passed to ``healpy.read_map`` when
+              ``footprint_mask`` is a FITS path (default ``None``: read native ordering, since
+              total area is invariant to RING vs NESTED).
             - ``nside`` : int, HEALPix nside for fallback ``get_area`` (default 4096).
             - ``center_stars`` : bool, mean-subtract star fields ``p``, ``de``, ``q`` before
               computing variances, shot noise, and ``rho``/``tau`` interpolators
@@ -96,10 +97,10 @@ class CovTauTh:
             - ``xi_plus``, ``xi_minus`` : callable or ``(theta_arcmin, xi)`` tuple giving the
               galaxy shear correlation functions (e.g. fiducial theory). Required by default
               so blinded catalogues are never correlated galaxy-galaxy; pass
-              ``allow_galaxy_gg=True`` to opt into measuring ``xi_pm`` directly on unblinded
-              or mock catalogues.
-            - ``allow_galaxy_gg`` : bool, opt into running galaxy-galaxy TreeCorr when
-              ``xi_plus`` or ``xi_minus`` is omitted (default ``False``).
+              ``use_data_xi_pm=True`` to measure ``xi_pm`` directly from the galaxy catalogue
+              on unblinded or mock data.
+            - ``use_data_xi_pm`` : bool, measure ``xi_plus``/``xi_minus`` directly from the
+              galaxy catalogue when omitted (default ``False``, blind-safe).
             - ``extrap_small`` : bool, hold ``rho``/``tau``/``xi`` constant below the smallest
               measured bin instead of zeroing (default ``True``).
             - ``num_threads`` : int, TreeCorr thread count (default from ``treecorr_config``).
@@ -147,7 +148,7 @@ class CovTauTh:
         elif footprint_mask is not None:
             self.A = (
                 self.get_area_from_mask(
-                    footprint_mask, nest=kwargs.get("footprint_nest", False)
+                    footprint_mask, nest=kwargs.get("footprint_nest", None)
                 )
                 * 3600.0
             )
@@ -179,85 +180,40 @@ class CovTauTh:
             self.sigma_05 = None
             self.sigma_25 = None
 
-        # Interpolate rho stats
-        self.rho_0_p_itp = self.build_interpolator(self.psf, self.psf, type="plus")
-        self.rho_0_m_itp = self.build_interpolator(self.psf, self.psf, type="minus")
-        self.rho_1_p_itp = self.build_interpolator(
-            self.psf_error, self.psf_error, type="plus"
-        )
-        self.rho_1_m_itp = self.build_interpolator(
-            self.psf_error, self.psf_error, type="minus"
-        )
-        self.rho_2_p_itp = self.build_interpolator(
-            self.psf, self.psf_error, type="plus"
-        )
-        self.rho_2_m_itp = self.build_interpolator(
-            self.psf, self.psf_error, type="minus"
-        )
-        self.rho_3_p_itp = (
-            self.build_interpolator(self.size_error, self.size_error, type="plus")
-            if self.use_eta
-            else None
-        )
-        self.rho_3_m_itp = (
-            self.build_interpolator(self.size_error, self.size_error, type="minus")
-            if self.use_eta
-            else None
-        )
-        self.rho_4_p_itp = (
-            self.build_interpolator(self.psf_error, self.size_error, type="plus")
-            if self.use_eta
-            else None
-        )
-        self.rho_4_m_itp = (
-            self.build_interpolator(self.psf_error, self.size_error, type="minus")
-            if self.use_eta
-            else None
-        )
-        self.rho_5_p_itp = (
-            self.build_interpolator(self.psf, self.size_error, type="plus")
-            if self.use_eta
-            else None
-        )
-        self.rho_5_m_itp = (
-            self.build_interpolator(self.psf, self.size_error, type="minus")
-            if self.use_eta
-            else None
-        )
-
-        # Interpolate tau stats
-        self.tau_0_p_itp = self.build_interpolator(self.gal, self.psf, type="plus")
-        self.tau_0_m_itp = self.build_interpolator(self.gal, self.psf, type="minus")
-        self.tau_2_p_itp = self.build_interpolator(
-            self.gal, self.psf_error, type="plus"
-        )
-        self.tau_2_m_itp = self.build_interpolator(
-            self.gal, self.psf_error, type="minus"
-        )
-        self.tau_5_p_itp = (
-            self.build_interpolator(self.gal, self.size_error, type="plus")
-            if self.use_eta
-            else None
-        )
-        self.tau_5_m_itp = (
-            self.build_interpolator(self.gal, self.size_error, type="minus")
-            if self.use_eta
-            else None
-        )
+        # Interpolate rho and tau statistics (one TreeCorr pass per pair of catalogues)
+        self._gg_cache = {}
+        corr_specs = [
+            ("rho_0", self.psf, self.psf, False),
+            ("rho_1", self.psf_error, self.psf_error, False),
+            ("rho_2", self.psf, self.psf_error, False),
+            ("rho_3", self.size_error, self.size_error, True),
+            ("rho_4", self.psf_error, self.size_error, True),
+            ("rho_5", self.psf, self.size_error, True),
+            ("tau_0", self.gal, self.psf, False),
+            ("tau_2", self.gal, self.psf_error, False),
+            ("tau_5", self.gal, self.size_error, True),
+        ]
+        for name, c1, c2, needs_eta in corr_specs:
+            if needs_eta and not self.use_eta:
+                setattr(self, f"{name}_p_itp", None)
+                setattr(self, f"{name}_m_itp", None)
+            else:
+                setattr(self, f"{name}_p_itp", self.build_interpolator(c1, c2, type="plus"))
+                setattr(self, f"{name}_m_itp", self.build_interpolator(c1, c2, type="minus"))
 
         self.rho_stats = kwargs.get("rho_stats", None)
         self.tau_stats = kwargs.get("tau_stats", None)
         self.xi_plus = kwargs.get("xi_plus", None)
         self.xi_minus = kwargs.get("xi_minus", None)
-        self.allow_galaxy_gg = bool(kwargs.get("allow_galaxy_gg", False))
+        self.use_data_xi_pm = bool(kwargs.get("use_data_xi_pm", False))
 
         # Blind-safe by default: require precomputed/theory xi_plus and xi_minus unless
-        # allow_galaxy_gg=True is explicitly requested on an unblinded or mock catalogue.
-        if (self.xi_plus is None or self.xi_minus is None) and not self.allow_galaxy_gg:
+        # use_data_xi_pm=True is explicitly passed for an unblinded or mock catalogue.
+        if (self.xi_plus is None or self.xi_minus is None) and not self.use_data_xi_pm:
             raise ValueError(
-                "CovTauTh refuses to run galaxy-galaxy TreeCorr by default to protect "
-                "blinded catalogues. Supply precomputed/theory xi_plus and xi_minus, "
-                "or pass allow_galaxy_gg=True explicitly for unblinded/mock catalogues."
+                "CovTauTh refuses to measure galaxy-galaxy xi_pm from the data by default "
+                "to protect blinded catalogues. Supply precomputed/theory xi_plus and "
+                "xi_minus, or pass use_data_xi_pm=True explicitly for unblinded/mock catalogues."
             )
 
         if self.xi_plus is not None:
@@ -283,50 +239,29 @@ class CovTauTh:
         gg.process(dummy_cat, dummy_cat)
         self.bins = gg.meanr
 
+        tau_itps = {
+            "0": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
+            "2": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
+            "5": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
+        }
+        rho_itps = {
+            "00": ({"p": self.rho_0_p_itp, "m": self.rho_0_m_itp}, self.sigma_00),
+            "22": ({"p": self.rho_1_p_itp, "m": self.rho_1_m_itp}, self.sigma_22),
+            "55": ({"p": self.rho_3_p_itp, "m": self.rho_3_m_itp}, self.sigma_55),
+            "02": ({"p": self.rho_2_p_itp, "m": self.rho_2_m_itp}, self.sigma_02),
+            "05": ({"p": self.rho_5_p_itp, "m": self.rho_5_m_itp}, self.sigma_05),
+            "25": ({"p": self.rho_4_p_itp, "m": self.rho_4_m_itp}, self.sigma_25),
+        }
         self._sn_cache = {}
         self.component_dict = {
-            "00": {
-                "eb": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
-                "ec": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
-                "bc": {"p": self.rho_0_p_itp, "m": self.rho_0_m_itp},
-                "sigma_bc": self.sigma_00,
-                "diag_pair": ("00", "00"),
-            },
-            "22": {
-                "eb": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
-                "ec": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
-                "bc": {"p": self.rho_1_p_itp, "m": self.rho_1_m_itp},
-                "sigma_bc": self.sigma_22,
-                "diag_pair": ("22", "22"),
-            },
-            "55": {
-                "eb": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
-                "ec": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
-                "bc": {"p": self.rho_3_p_itp, "m": self.rho_3_m_itp},
-                "sigma_bc": self.sigma_55,
-                "diag_pair": ("55", "55"),
-            },
-            "02": {
-                "eb": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
-                "ec": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
-                "bc": {"p": self.rho_2_p_itp, "m": self.rho_2_m_itp},
-                "sigma_bc": self.sigma_02,
-                "diag_pair": ("00", "22"),
-            },
-            "05": {
-                "eb": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
-                "ec": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
-                "bc": {"p": self.rho_5_p_itp, "m": self.rho_5_m_itp},
-                "sigma_bc": self.sigma_05,
-                "diag_pair": ("00", "55"),
-            },
-            "25": {
-                "eb": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
-                "ec": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
-                "bc": {"p": self.rho_4_p_itp, "m": self.rho_4_m_itp},
-                "sigma_bc": self.sigma_25,
-                "diag_pair": ("22", "55"),
-            },
+            key: {
+                "eb": tau_itps[key[0]],
+                "ec": tau_itps[key[1]],
+                "bc": rho_itp,
+                "sigma_bc": sigma_bc,
+                "diag_pair": (key[0] * 2, key[1] * 2),
+            }
+            for key, (rho_itp, sigma_bc) in rho_itps.items()
         }
 
     def params_default(self):
@@ -360,16 +295,23 @@ class CovTauTh:
         self._params = params
 
     @staticmethod
-    def get_area_from_mask(footprint_mask, nest=False):
+    def get_area_from_mask(footprint_mask, nest=None):
         """
         Compute the survey footprint area in deg^2 from a HEALPix mask.
+
+        Reads FITS files in their native ordering and dtype by default (total
+        area is invariant to RING vs NESTED, and keeping uint8 nside=4096 masks
+        native avoids a 1.6 GB float64 allocation). Binary/integer masks count
+        pixels with ``m > 0``; floating-point masks in ``[0, 1]`` sum their
+        pixel weights, ignoring non-finite and ``hp.UNSEEN`` (negative) values.
 
         Parameters
         ----------
         footprint_mask : str, os.PathLike or 1D numpy.ndarray
             Path to a HEALPix mask FITS file or an already-loaded 1D mask array.
-        nest : bool, optional
-            Passed to ``healpy.read_map`` when ``footprint_mask`` is a path.
+        nest : bool or None, optional
+            Passed to ``healpy.read_map`` when ``footprint_mask`` is a path
+            (default ``None``: preserve the file's native ordering).
 
         Returns
         -------
@@ -377,11 +319,16 @@ class CovTauTh:
             Footprint area in deg^2.
         """
         if isinstance(footprint_mask, (str, os.PathLike)):
-            m = hp.read_map(str(footprint_mask), nest=nest)
+            m = hp.read_map(str(footprint_mask), nest=nest, dtype=None)
         else:
             m = np.asarray(footprint_mask)
         nside = hp.npix2nside(len(m))
-        return float(np.sum(m > 0) * hp.nside2pixarea(nside, degrees=True))
+        valid = m[np.isfinite(m) & (m > 0)]
+        if valid.dtype.kind == "f" and valid.size and float(valid.max()) <= 1.0:
+            eff_pixels = float(valid.sum())
+        else:
+            eff_pixels = float(valid.size)
+        return eff_pixels * hp.nside2pixarea(nside, degrees=True)
 
     def get_area(self, cat_gal, nside):
         """
@@ -390,27 +337,11 @@ class CovTauTh:
         For sparse samples (e.g. tomographic bins), prefer passing ``footprint_mask``
         or ``area`` to ``__init__`` so empty pixels do not bias the area low.
         """
-        ra = cat_gal[self._params["ra_col"]]
-        dec = cat_gal[self._params["dec_col"]]
-
-        theta = (90 - dec) * np.pi / 180
-        phi = ra * np.pi / 180
-
-        pix = hp.ang2pix(nside, theta, phi)
-
-        n_map = np.zeros(hp.nside2npix(nside))
-
-        unique_pix, _, idx_pix = np.unique(
-            pix, return_index=True, return_inverse=True
-        )
-
-        n_map[unique_pix] += np.bincount(
-            idx_pix, weights=cat_gal[self._params["w_col"]]
-        )
-
-        mask = n_map != 0
-
-        return float(np.sum(mask) * hp.nside2pixarea(nside, degrees=True))
+        keep = np.asarray(cat_gal[self._params["w_col"]]) != 0
+        ra = np.asarray(cat_gal[self._params["ra_col"]])[keep]
+        dec = np.asarray(cat_gal[self._params["dec_col"]])[keep]
+        pix = hp.ang2pix(nside, ra, dec, lonlat=True)
+        return float(np.unique(pix).size * hp.nside2pixarea(nside, degrees=True))
 
     def get_effective_number_density(self, cat_gal):
         """
@@ -522,18 +453,24 @@ class CovTauTh:
 
     def build_interpolator(self, cat_1, cat_2, type):
         """
-        Build a linear-spline interpolator for the two-point correlation of
-        ``cat_1`` and ``cat_2`` over ``[0.08', 1000']``.
+        Build a piecewise-linear interpolator for the two-point correlation of
+        ``cat_1`` and ``cat_2`` over ``[0.08', 1000']`` (cached per catalogue pair
+        so ``plus`` and ``minus`` share a single TreeCorr pass).
         """
         assert type in ["plus", "minus"], "The type must be either 'plus' or 'minus'"
 
-        gg_kwargs = dict(nbins=30, min_sep=8e-2, max_sep=1e3, sep_units="arcmin")
-        if self._num_threads is not None:
-            gg_kwargs["num_threads"] = self._num_threads
-        gg = treecorr.GGCorrelation(**gg_kwargs)
-        gg.process(cat_1, cat_2)
-        values = gg.xip if type == "plus" else gg.xim
-        return _make_interp(gg.meanr, values, extrap_small=self.extrap_small)
+        key = (id(cat_1), id(cat_2))
+        if key not in self._gg_cache:
+            gg_kwargs = dict(nbins=30, min_sep=8e-2, max_sep=1e3, sep_units="arcmin")
+            if self._num_threads is not None:
+                gg_kwargs["num_threads"] = self._num_threads
+            gg = treecorr.GGCorrelation(**gg_kwargs)
+            gg.process(cat_1, cat_2)
+            self._gg_cache[key] = (gg.meanr, gg.xip, gg.xim)
+        meanr, xip, xim = self._gg_cache[key]
+        return _make_interp(
+            meanr, xip if type == "plus" else xim, extrap_small=self.extrap_small
+        )
 
     def build_cov(self, **kwargs):
         """
@@ -550,8 +487,9 @@ class CovTauTh:
             Include the star-side mixed term ``sigma_bc / (pi A n_star) * int xi_+``
             (default ``True``).
         include_cross_sn : bool, optional
-            Include cross-component shot noise on the off-diagonal blocks ``02``, ``05``, ``25``
-            (default ``True``).
+            Include cross-statistic shot noise on the off-diagonal blocks
+            ``Cov(tau_0, tau_2)`` (``"02"``), ``Cov(tau_0, tau_5)`` (``"05"``),
+            and ``Cov(tau_2, tau_5)`` (``"25"``) (default ``True``).
         nbin_ang : int, optional
             Angular quadrature points on ``[0, pi]`` (default 129).
         nbin_rad : int, optional
@@ -642,10 +580,12 @@ class CovTauTh:
         """
         Compute the shot-noise covariance block for ``component``.
 
-        For diagonal blocks (``00``, ``22``, ``55``), this is TreeCorr's exact
-        pair-weighted shot noise. For cross blocks (``02``, ``05``, ``25``) on
-        shared star positions, it scales the geometric mean of the diagonal shot
-        noises by the zero-lag star-field correlation coefficient.
+        For auto-covariance blocks (``"00"`` for ``tau_0``, ``"22"`` for ``tau_2``,
+        ``"55"`` for ``tau_5``), this is TreeCorr's pair-weighted shot noise.
+        For cross-covariance blocks (``"02"`` for ``(tau_0, tau_2)``, ``"05"`` for
+        ``(tau_0, tau_5)``, ``"25"`` for ``(tau_2, tau_5)``) on shared star
+        positions, it scales the geometric mean of the diagonal shot noises by
+        the zero-lag correlation coefficient of the two PSF star fields.
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
@@ -756,20 +696,13 @@ class CovTauTh:
         tau_c = self.component_dict[component]["ec"]
         return self._compute_cv_plus(tau_b["p"], tau_c["p"], **kwargs)
 
-    def compute_cv_minus(self, component, **kwargs):
+    def _compute_cv_minus(self, f1_itp, f2_itp, **kwargs):
         """
-        Compute the ``xi_- * rho_- + tau_- * tau_-`` cosmic-variance block for ``component``.
+        Compute the ``xi_-`` cosmic-variance integral of two correlation functions.
 
-        Uses rotational invariance of the outer ``varphi`` integral (exact factor ``2*pi``
-        at ``varphi = 0``).
+        Uses rotational invariance of the outer ``varphi`` integral (exact factor
+        ``2*pi`` at ``varphi = 0``).
         """
-        assert component in self.component_dict.keys(), (
-            "The component must be in the following list: %s"
-            % self.component_dict.keys()
-        )
-        tau_b = self.component_dict[component]["eb"]
-        tau_c = self.component_dict[component]["ec"]
-        rho = self.component_dict[component]["bc"]
         nbin_ang = kwargs.get("nbin_ang", 129)
         phi_angle = np.linspace(0.0, 2.0 * np.pi, nbin_ang)
         phi_radius = self._radial_grid(kwargs)
@@ -786,35 +719,32 @@ class CovTauTh:
         nb = np.sqrt(bx**2 + by**2)
         pb = np.arctan2(by, bx)
 
-        c4a, s4a = np.cos(4.0 * pa), np.sin(4.0 * pa)
-        c4b, s4b = np.cos(4.0 * pb), np.sin(4.0 * pb)
+        f1_c = integrate.simpson(f1_itp(na) * np.cos(4.0 * pa), x=phi_angle, axis=-1)
+        f1_s = integrate.simpson(f1_itp(na) * np.sin(4.0 * pa), x=phi_angle, axis=-1)
+        f2_c = integrate.simpson(f2_itp(nb) * np.cos(4.0 * pb), x=phi_angle, axis=-1)
+        f2_s = integrate.simpson(f2_itp(nb) * np.sin(4.0 * pb), x=phi_angle, axis=-1)
 
-        tb_c = integrate.simpson(tau_b["m"](na) * c4a, x=phi_angle, axis=-1)
-        tb_s = integrate.simpson(tau_b["m"](na) * s4a, x=phi_angle, axis=-1)
-        tc_c = integrate.simpson(tau_c["m"](nb) * c4b, x=phi_angle, axis=-1)
-        tc_s = integrate.simpson(tau_c["m"](nb) * s4b, x=phi_angle, axis=-1)
-
-        xi_c = integrate.simpson(self.xi_minus_itp(na) * c4a, x=phi_angle, axis=-1)
-        xi_s = integrate.simpson(self.xi_minus_itp(na) * s4a, x=phi_angle, axis=-1)
-        rh_c = integrate.simpson(rho["m"](nb) * c4b, x=phi_angle, axis=-1)
-        rh_s = integrate.simpson(rho["m"](nb) * s4b, x=phi_angle, axis=-1)
-
-        ang = (
-            0.5
-            * (
-                tb_c[:, None, :] * tc_c[None, :, :]
-                + tc_c[:, None, :] * tb_c[None, :, :]
-                + tb_s[:, None, :] * tc_s[None, :, :]
-                + tc_s[:, None, :] * tb_s[None, :, :]
-            )
-            + 0.5
-            * (
-                xi_c[:, None, :] * rh_c[None, :, :]
-                + rh_c[:, None, :] * xi_c[None, :, :]
-                + xi_s[:, None, :] * rh_s[None, :, :]
-                + rh_s[:, None, :] * xi_s[None, :, :]
-            )
+        ang = 0.5 * (
+            f1_c[:, None, :] * f2_c[None, :, :]
+            + f2_c[:, None, :] * f1_c[None, :, :]
+            + f1_s[:, None, :] * f2_s[None, :, :]
+            + f2_s[:, None, :] * f1_s[None, :, :]
         )
         return integrate.simpson(
             ang * phi_radius[None, None, :], x=phi_radius, axis=-1
         ) / (4.0 * np.pi * self.A)
+
+    def compute_cv_minus(self, component, **kwargs):
+        """
+        Compute the ``xi_- * rho_- + tau_- * tau_-`` cosmic-variance block for ``component``.
+        """
+        assert component in self.component_dict.keys(), (
+            "The component must be in the following list: %s"
+            % self.component_dict.keys()
+        )
+        tau_b = self.component_dict[component]["eb"]
+        tau_c = self.component_dict[component]["ec"]
+        rho = self.component_dict[component]["bc"]
+        return self._compute_cv_minus(tau_b["m"], tau_c["m"], **kwargs) + (
+            self._compute_cv_minus(self.xi_minus_itp, rho["m"], **kwargs)
+        )
