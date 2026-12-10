@@ -38,12 +38,14 @@ import scipy.integrate as integrate
 import scipy.optimize as optimize
 import treecorr
 from astropy.io import fits
+from scipy.spatial import cKDTree
 
 STAR_FIELDS = ("0", "2", "5")
 RHO_STATS = (("0", "0"), ("2", "2"), ("0", "2"), ("5", "5"), ("2", "5"), ("0", "5"))
 
 # Correlation functions are measured over [R_MIN, R_MAX + largest bin] and the cosmic
-# variance integrated to R_MAX [arcmin].
+# variance integrated to R_MAX [arcmin]. Stars closer than R_MIN are measurements of the same
+# star in several exposures.
 R_MIN, R_MAX = 8e-2, 1e3
 
 
@@ -153,9 +155,14 @@ class CovTauTh:
         }
         self._sigma = {("g", "g"): self._zero_lag(gal, gal)}
         self._floor = {("g", "g"): 0.0}
+        xyz = np.column_stack([star.x, star.y, star.z])
+        self._repeats = cKDTree(xyz).query_pairs(
+            np.deg2rad(R_MIN / 60), output_type="ndarray"
+        )
         for a, b in self.rho_stats_order:
             pair = (self.cats[a],) if a == b else (self.cats[a], self.cats[b])
-            xi, sigma = self._measure(*pair), self._zero_lag(pair[0], pair[-1])
+            xi = self._measure(*pair)
+            sigma = self._zero_lag(pair[0], pair[-1], self._repeats)
             for key in ((a, b), (b, a)):
                 self._xi[key], self._sigma[key] = xi, sigma
                 self._floor[key] = float(self._mean[a] @ self._mean[b])
@@ -223,12 +230,19 @@ class CovTauTh:
         return cats
 
     @staticmethod
-    def _zero_lag(a, b):
+    def _zero_lag(a, b, repeats=None):
         """Covariance per component ``<a1 b1 + a2 b2> / 2`` of two fields on the same points.
 
         A point enters the covariance of a weighted mean with its squared weight.
+        ``repeats``, shape ``(npair, 2)``, are points at the same position (one star seen in
+        several exposures): everything correlated with one is correlated with the other, so
+        their product adds to the variance of the point.
         """
-        return float(0.5 * np.average(a.g1 * b.g1 + a.g2 * b.g2, weights=a.w**2))
+        total = np.sum(a.w**2 * (a.g1 * b.g1 + a.g2 * b.g2))
+        if repeats is not None:
+            for i, j in (repeats.T, repeats.T[::-1]):
+                total += np.sum(a.g1[i] * b.g1[j] + a.g2[i] * b.g2[j])
+        return float(0.5 * total / np.sum(a.w**2))
 
     def _measure(self, *cats):
         """``((r, xi_plus), (r, xi_minus))`` over the range the covariance integrals need."""
@@ -252,6 +266,9 @@ class CovTauTh:
         ``_shared[where, k, l]``: the same integral for pairs that have a point in
         common, a galaxy or a star, which carries its own noise. It is one over the
         number of galaxies (or stars) for uniform densities.
+
+        ``_clustering``: ``(r, 1 + w)``, the excess of star pairs at separations below a
+        pixel [arcmin].
         """
         npix = hp.nside2npix(self.nside)
         pix = {
@@ -307,6 +324,15 @@ class CovTauTh:
             np.sum(first["gal"] * n_star) ** 2
         )
 
+        # Pairs of stars over those of the density map, whose pixels hide how stars cluster.
+        ss = treecorr.NNCorrelation(
+            nbins=16, min_sep=R_MIN, max_sep=pixel, sep_units="arcmin", **self._threads
+        )
+        ss.process(star)
+        annuli = np.pi * np.diff(np.append(ss.left_edges, ss.right_edges[-1]) ** 2)
+        smooth = 0.5 * np.sum(n_star**2) / pixel**2 * annuli
+        self._clustering = (ss.rnom, ss.weight / smooth)
+
     # ------------------------------------------------------------------
     # Covariance of the elementary estimators
     # ------------------------------------------------------------------
@@ -337,7 +363,9 @@ class CovTauTh:
         With ``d = r - b``, ``b`` uniform over the annulus: ``cv[pair]`` holds the averages
         of ``xi_plus(|d|)`` and ``xi_minus(|d|) cos(4 arg d)`` at the radii ``r``, shape
         ``(2, nbins, nr)``, and ``mixed[pair]`` that of ``xi_plus`` with ``r`` averaged over
-        the annulus of another bin, shape ``(nbins, nbins)``.
+        the annulus of another bin, shape ``(nbins, nbins)``. ``mixed`` is for two points
+        around a common one, and weights two stars by their clustering, whose own average
+        comes last.
         """
         # Nodes in b^2, for an average over area, and in the angle, clustered towards 0,
         # where |d| is smallest.
@@ -349,6 +377,8 @@ class CovTauTh:
         weights = np.outer(0.5 * wr, 3 * u**2 / 32).ravel()
 
         radii, bins = (r[:, None] - points[:, None] for r in (self._radii, b.ravel()))
+        excess = np.interp(np.abs(bins), *self._clustering, right=1.0)
+        over_bins = lambda x: (x @ weights).reshape(-1, *b.shape) @ (0.5 * wr)
         cv, mixed = {}, {}
         for pair, (plus, minus) in self._xi.items():
             plus, minus = _interpolator(plus), _interpolator(minus)
@@ -358,10 +388,9 @@ class CovTauTh:
                     (minus(np.abs(radii)) * np.cos(4 * np.angle(radii))) @ weights,
                 ]
             )
-            mixed[pair] = (plus(np.abs(bins)) @ weights).reshape(-1, *b.shape) @ (
-                0.5 * wr
-            )
-        return cv, mixed
+            far = plus(np.abs(bins)) * (excess if pair != ("g", "g") else 1.0)
+            mixed[pair] = over_bins(far)
+        return cv, mixed, over_bins(excess)
 
     _radii = np.geomspace(1e-2, R_MAX, 300)
 
@@ -375,7 +404,7 @@ class CovTauTh:
         variance there if both points are shared (shot noise).
         """
         (k1, a, b), (k2, c, d) = est1, est2
-        cv, mixed = self._angular
+        cv, mixed, clustering = self._angular
         block = np.zeros((len(self.bins),) * 2)
         measure = np.pi * self._radii * np.interp(self._radii, *self._overlap[k1, k2])
         # Each pairing: the two field pairs, and the kind of point each can share. The
@@ -404,7 +433,7 @@ class CovTauTh:
             for at, noisy, far in ((at1, pair1, pair2), (at2, pair2, pair1)):
                 if at:
                     block += self._shared[at, k1, k2] * (
-                        self._sigma[noisy] * (mixed[far] + self._floor[far])
+                        self._sigma[noisy] * (mixed[far] + self._floor[far] * clustering)
                         + 0.5 * self._floor[noisy] * mixed[far]
                     )
             if at1 and at2:

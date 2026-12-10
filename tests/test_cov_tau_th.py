@@ -137,6 +137,7 @@ def test_mixed_term_averages_over_the_bins():
     """Mean correlation of two stars drawn in the annuli of two bins, against random draws."""
     c = 4.0
     cov = _cov(lambda r: np.exp(-(r**2) / (2 * c**2)))
+    cov._clustering = ([0.0], [1.0])
     mixed = cov._angular[1]["0", "0"] / cov._sigma["0", "0"]
     rng = np.random.default_rng(1)
 
@@ -149,6 +150,45 @@ def test_mixed_term_averages_over_the_bins():
         assert mixed[i, j] == pytest.approx(
             np.mean(np.exp(-(d**2) / (2 * c**2))), rel=tolerance
         )
+
+
+def test_repeated_stars_add_no_information():
+    """Every star seen in two exposures with the same shape: the covariance of the stars seen once."""
+    gal, star = _catalogues()
+    once = _cov(cats=(gal, star))
+    twice = _cov(cats=(gal, {k: np.tile(v, 2) for k, v in star.items()}))
+    for theta in (None, THETA):
+        v, v2 = once.build_cov(theta), twice.build_cov(theta)
+        assert np.allclose(np.diag(v2) / np.diag(v), 1, atol=0.02)
+    v, v2 = once.build_joint_cov(THETA), twice.build_joint_cov(THETA)
+    assert np.allclose(np.diag(v2) / np.diag(v), 1, atol=0.02)
+
+
+def test_shape_noise_of_clustered_stars():
+    """Cov(tau) of galaxies without shear, against the sum over the stars around every galaxy."""
+    gal, star = _catalogues(n_gal=3000, n_star=30_000, star_mean=0.0)
+    rng = np.random.default_rng(5)
+    shift = rng.normal(0.0, 2.0 / 60, (2, 2, 30_000))  # pairs of stars a few arcmin apart
+    star = {k: np.tile(v, 2) for k, v in star.items()}
+    star["RA"] += shift[:, 0].ravel()
+    star["Dec"] += shift[:, 1].ravel()
+    cov = _cov(cats=(gal, star), xi_plus=np.zeros_like, xi_minus=np.zeros_like)
+    g, p = cov.cats["g"], cov.cats["0"]
+    sums = np.zeros((3000, 5), complex)
+    for i in range(3000):
+        # Flat sky: the field is small enough around the equator.
+        dx = (p.ra - g.ra[i]) * np.cos(g.dec[i])
+        b = np.digitize(np.rad2deg(np.hypot(dx, p.dec - g.dec[i])) * 60, cov._edges) - 1
+        ok = (b >= 0) & (b < 5)
+        for part, unit in ((p.g1, 1), (p.g2, 1j)):
+            sums[i] += unit * np.bincount(b[ok], part[ok], 5)
+        sums[i] += np.bincount(b[ok], minlength=5) * (cov._mean["0"] @ [1, 1j])
+    pairs = treecorr.NNCorrelation(CONFIG)
+    pairs.process(g, p)
+    exact = np.einsum("g,gi,gj->ij", g.w**2, sums, sums.conj()).real
+    exact *= cov._sigma["g", "g"] / np.outer(pairs.weight, pairs.weight)
+    ratio = np.diag(cov.build_cov())[:5] / np.diag(exact)
+    assert np.allclose(ratio, 1, atol=0.1), ratio
 
 
 def test_pair_densities():
