@@ -15,8 +15,6 @@ from astropy.io import fits
 from astropy.table import Table
 from tqdm import tqdm
 
-from shear_psf_leakage.rho_tau_cov import fit_leakage
-
 #: Seed for the k-means jackknife patch centres when ``params`` has no
 #: ``patch_seed`` entry, so repeated runs on the same input give the same patches.
 DEFAULT_PATCH_SEED = 1234
@@ -2955,44 +2953,6 @@ class PSFErrorFit:
             @ inv_cov
             @ tau_vec
         )
-
-    def get_least_squares_params_residual_cov(self, v0, w, n_samples=10000, seed=None):
-        """
-        Least-squares fit with the semi-analytical residual covariance.
-
-        Minimises the chi square of ``tau - rho @ theta`` under its own covariance
-        ``V(theta) = v0 + sum_bb' theta_b theta_b' w[b, b']``, which carries the
-        noise of the rho templates and is re-evaluated at every step
-        (``shear_psf_leakage.rho_tau_cov.fit_leakage``). Use without the fourth
-        moment.
-
-        Parameters
-        ----------
-        v0, w : np.array
-            Output of ``CovTauTh.residual_cov_terms``.
-        n_samples : int
-            Number of Gaussian samples drawn from the fitted parameters and their
-            covariance.
-        seed : int, optional
-            Seed of the samples.
-
-        Returns
-        -------
-        np.array
-            Samples of the parameters
-        np.array
-            16th, 50th and 84th percentiles of the samples
-        np.array
-            Error bars at the 68% confidence level.
-        dict
-            The fit: ``theta``, ``cov``, ``sigma``, ``chi2``, ``dof``.
-        """
-        fit = fit_leakage(self.build_rho_matrix(), self.build_tau_vec(), v0, w)
-        samples = np.random.default_rng(seed).multivariate_normal(
-            fit["theta"], fit["cov"], size=n_samples
-        )
-        result, q = self.get_mcmc_from_samples(samples)
-        return samples, result, q, fit
 
     def get_least_squares_params_samples(
         self, npatch, apply_debias=False, n_samples=10000, verbose=True

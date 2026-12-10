@@ -10,6 +10,17 @@ from .test_cov_tau_th import TC_CFG, _synthetic_catalogues
 QUAD = dict(nbin_ang=33, nbin_rad=60)
 
 
+def _rho_design(cov):
+    """``D[b]`` with ``(rho @ theta)_tau = sum_b theta_b D[b] @ rho`` on build_joint_cov's vector."""
+    n, nf = len(cov.bins), len(cov.fields)
+    out = np.zeros((nf, nf * n, len(cov.rho_stats_order) * n))
+    for ib, b in enumerate(cov.fields):
+        for ic, c in enumerate(cov.fields):
+            k = cov.rho_stats_order.index(tuple(sorted((b, c))))
+            out[ib, ic * n : (ic + 1) * n, k * n : (k + 1) * n] = np.eye(n)
+    return out
+
+
 def _cov(center_stars=False, **kwargs):
     cat_gal, cat_psf = _synthetic_catalogues(n_gal=300, n_star=300)
     theta = np.geomspace(0.05, 500.0, 50)
@@ -42,10 +53,10 @@ def test_residual_cov_is_the_contraction_of_the_joint_cov():
         cov = _cov(center_stars)
         n = TC_CFG["nbins"]
         joint = cov.build_joint_cov(theta, **QUAD)
-        b = np.einsum("i,iab->ab", theta, cov.rho_design())
+        b = np.einsum("i,iab->ab", theta, _rho_design(cov))
         c_rr, c_rt, c_tt = joint[: 6 * n, : 6 * n], joint[: 6 * n, 6 * n :], joint[6 * n :, 6 * n :]
         contracted = c_tt - b @ c_rt - c_rt.T @ b.T + b @ c_rr @ b.T
-        closed = cov.build_residual_cov(theta, **QUAD)
+        closed = residual_cov(theta, *cov.residual_cov_terms(**QUAD))
         scale = np.sqrt(np.outer(np.diag(closed), np.diag(closed)))
         print("contraction vs closed form:", np.max(np.abs(contracted - closed) / scale),
               "largest cancelling term / result:", np.max(np.abs(b @ c_rr @ b.T) / scale))
@@ -135,8 +146,9 @@ def test_fit_leakage_removes_the_attenuation_of_noisy_templates():
     assert np.mean(gls) < truth[0] - 10 * error
     # Fixed covariance: the fit is generalised least squares.
     fixed = fit_leakage(x, y, v0)
-    assert np.allclose(fixed["theta"], fixed["theta_gls"], rtol=1e-8)
-    assert np.allclose(fixed["cov"], np.linalg.inv(x.T @ np.linalg.solve(v0, x)), rtol=1e-5)
+    assert np.array_equal(fixed["theta"], fixed["theta_gls"])
+    assert np.allclose(fixed["cov"], np.linalg.inv(x.T @ np.linalg.solve(v0, x)), rtol=1e-12)
+    assert np.array_equal(fit_leakage(x, y, v0, np.zeros_like(w))["theta"], fixed["theta"])
 
 
 def test_a_constant_star_field_has_zero_rho_and_template_covariance():
@@ -169,9 +181,9 @@ def test_residual_cov_respects_include_star_mt_false():
     cov = _cov(center_stars=False)
     n = TC_CFG["nbins"]
     joint = cov.build_joint_cov(theta, include_star_mt=False, **QUAD)
-    b = np.einsum("i,iab->ab", theta, cov.rho_design())
+    b = np.einsum("i,iab->ab", theta, _rho_design(cov))
     c_rr, c_rt, c_tt = joint[: 6 * n, : 6 * n], joint[: 6 * n, 6 * n :], joint[6 * n :, 6 * n :]
     contracted = c_tt - b @ c_rt - c_rt.T @ b.T + b @ c_rr @ b.T
-    closed = cov.build_residual_cov(theta, include_star_mt=False, **QUAD)
+    closed = residual_cov(theta, *cov.residual_cov_terms(include_star_mt=False, **QUAD))
     scale = np.sqrt(np.outer(np.diag(closed), np.diag(closed)))
     assert np.max(np.abs(contracted - closed) / scale) < 1e-8

@@ -161,12 +161,12 @@ def test_compute_mt_factor_of_2_and_star_mixed_term():
     # Override rho_0 interpolator with a constant so integral over [0, pi] is exact = pi * rho_const
     cov._corr[("0", "0")].p = lambda x: np.full_like(x, rho_const, dtype=float)
 
-    mt_gal_only = cov.compute_mt("00", include_star_mt=False)
+    mt_gal_only = cov._mt(("g", "0"), ("g", "0"), include_star_mt=False)
     expected_gal = cov.sigma_e * rho_const / (cov.A * cov.n_e)
     assert np.allclose(mt_gal_only, expected_gal, rtol=1e-10)
 
-    mt_both = cov.compute_mt("00", include_star_mt=True)
-    expected_star = cov.sigma_00 * xi_const / (cov.A * cov.n_star)
+    mt_both = cov._mt(("g", "0"), ("g", "0"), include_star_mt=True)
+    expected_star = cov._sigma[("0", "0")] * xi_const / (cov.A * cov.n_star)
     assert np.allclose(mt_both, expected_gal + expected_star, rtol=1e-10)
 
 
@@ -184,17 +184,18 @@ def test_cross_shot_noise_and_symmetry():
         xi_plus=(theta, xip),
         xi_minus=(theta, xim),
     )
-    sn_00 = cov.compute_sn("00")
-    sn_22 = cov.compute_sn("22")
-    sn_02 = cov.compute_sn("02")
+    sn_00 = cov._sn(("g", "0"), ("g", "0"))
+    sn_22 = cov._sn(("g", "2"), ("g", "2"))
+    sn_02 = cov._sn(("g", "0"), ("g", "2"))
 
-    corr_02 = cov.sigma_02 / np.sqrt(cov.sigma_00 * cov.sigma_22)
+    s = cov._sigma
+    corr_02 = s[("0", "2")] / np.sqrt(s[("0", "0")] * s[("2", "2")])
     expected_diag = corr_02 * np.sqrt(np.diag(sn_00) * np.diag(sn_22))
     assert np.allclose(np.diag(sn_02), expected_diag, rtol=1e-12)
     assert np.allclose(sn_02 - np.diag(np.diag(sn_02)), 0.0)
 
     # Off-switch yields zeros
-    assert np.allclose(cov.compute_sn("02", include_cross_sn=False), 0.0)
+    assert np.allclose(cov._sn(("g", "0"), ("g", "2"), include_cross_sn=False), 0.0)
 
     full = cov.build_cov(nbin_ang=33, nbin_rad=40)
     assert full.shape == (15, 15)
@@ -233,13 +234,13 @@ def test_star_centring_default_uncentred_and_opt_in_removes_mean():
         xi_minus=lambda x: np.zeros_like(x, dtype=float),
     )
     assert cov_default.center_stars is False
-    assert np.isclose(cov_default.sigma_00, cov_raw.sigma_00, rtol=1e-14)
+    assert np.isclose(cov_default._sigma[("0", "0")], cov_raw._sigma[("0", "0")], rtol=1e-14)
     assert np.isclose(np.mean(cov_default.psf.g1), np.mean(cov_raw.psf.g1), rtol=1e-14)
     assert np.isclose(np.mean(cov_cen.psf.g1), 0.0, atol=1e-14)
     assert np.isclose(np.mean(cov_cen.psf_error.g1), 0.0, atol=1e-14)
     assert np.isclose(np.mean(cov_cen.size_error.g1), 0.0, atol=1e-14)
     assert abs(np.mean(cov_raw.psf.g1)) > 5e-3
-    assert cov_cen.sigma_00 < cov_raw.sigma_00
+    assert cov_cen._sigma[("0", "0")] < cov_raw._sigma[("0", "0")]
 
 
 def test_cv_tau_plus_excluded_by_default():
@@ -253,9 +254,11 @@ def test_cv_tau_plus_excluded_by_default():
         xi_plus=lambda x: np.zeros_like(x, dtype=float),
         xi_minus=lambda x: np.zeros_like(x, dtype=float),
     )
-    c_default = cov.compute_00_comp(compute_minus=False, nbin_ang=33, nbin_rad=40)
-    c_with_tau = cov.compute_00_comp(
-        compute_minus=False, include_cv_tau_plus=True, nbin_ang=33, nbin_rad=40
+    tau_0 = ("g", "0")
+    c_default = cov.cov_block(tau_0, tau_0, compute_minus=False, nbin_ang=33, nbin_rad=40)
+    c_with_tau = cov.cov_block(
+        tau_0, tau_0, compute_minus=False, include_cv_tau_plus=True, nbin_ang=33, nbin_rad=40
     )
-    cv_tau = cov.compute_cv_tau_plus("00", nbin_ang=33, nbin_rad=40)
+    tau_p = cov._corr[tau_0].p
+    cv_tau = cov._compute_cv_plus(tau_p, tau_p, nbin_ang=33, nbin_rad=40)
     assert np.allclose(c_with_tau - c_default, cv_tau, rtol=1e-12)
