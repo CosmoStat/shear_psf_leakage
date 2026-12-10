@@ -254,9 +254,10 @@ class CovTauTh:
             k: hp.ang2pix(self.nside, 0.5 * np.pi - c.dec, c.ra)
             for k, c in (("g", gal), ("s", star))
         }
-        count = lambda k, w=None: np.bincount(pix[k], weights=w, minlength=npix).astype(
-            float
-        )  # noqa: E731
+
+        def count(k, w=None):
+            return np.bincount(pix[k], weights=w, minlength=npix).astype(float)
+
         n_star, first = count("s"), {"gal": count("g", gal.w)}
         first["star"] = n_star
         weight = {k: n * n_star / np.sum(n * n_star) for k, n in first.items()}
