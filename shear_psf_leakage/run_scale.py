@@ -18,7 +18,6 @@ import astropy.coordinates as coords
 from cs_util import args as cs_args
 from cs_util import calc
 from cs_util import cat as cs_cat
-from cs_util import cosmo as cs_cos
 from cs_util import logging, plots
 from lmfit import Parameters, minimize
 from uncertainties import unumpy
@@ -48,11 +47,87 @@ def get_theo_xi(theta, dndz_path):
         xi_-
 
     """
+    from cs_util import cosmo as cs_cos
+
     z, nz, _ = cs_cat.read_dndz(dndz_path)
     cosmo = cs_cos.get_cosmo_default()
     xi_p, xi_m = cs_cos.xipm_theo(theta, cosmo, z, nz)
 
     return xi_p, xi_m
+
+
+def _evaluate_xi_theo(xi_theo, theta_arcmin):
+    """Evaluate caller-supplied theory ``(theta, xi_p, xi_m)`` at ``theta_arcmin``.
+
+    Parameters
+    ----------
+    xi_theo : tuple of array-like
+        ``(theta, xi_p, xi_m)`` where ``theta`` is in arcminutes (or an
+        ``astropy.units.Quantity`` convertible to arcminutes) and ``xi_p``,
+        ``xi_m`` are 1D arrays of matching length.
+    theta_arcmin : array-like
+        Target angular scales in arcminutes.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``(xi_p, xi_m)`` evaluated at ``theta_arcmin``.
+    """
+    if len(xi_theo) != 3:
+        raise ValueError(
+            "xi_theo must be a 3-tuple (theta, xi_p, xi_m), "
+            f"got length {len(xi_theo)}"
+        )
+    theta_raw, xi_p_raw, xi_m_raw = xi_theo
+    if hasattr(theta_raw, "to_value"):
+        theta_in = np.asarray(theta_raw.to_value(units.arcmin), dtype=float)
+    else:
+        theta_in = np.asarray(theta_raw, dtype=float)
+    xi_p_in = np.asarray(xi_p_raw, dtype=float)
+    xi_m_in = np.asarray(xi_m_raw, dtype=float)
+
+    if theta_in.ndim != 1 or xi_p_in.ndim != 1 or xi_m_in.ndim != 1:
+        raise ValueError("xi_theo arrays (theta, xi_p, xi_m) must be 1D")
+    if (
+        not (len(theta_in) == len(xi_p_in) == len(xi_m_in))
+        or len(theta_in) == 0
+    ):
+        raise ValueError(
+            "xi_theo arrays (theta, xi_p, xi_m) must be non-empty and "
+            "have matching lengths"
+        )
+    if np.any(theta_in <= 0):
+        raise ValueError("xi_theo theta values must be strictly positive")
+
+    theta_target = np.asarray(theta_arcmin, dtype=float)
+    if len(theta_in) == len(theta_target) and np.allclose(
+        theta_in, theta_target, rtol=1e-9, atol=0.0
+    ):
+        return xi_p_in.copy(), xi_m_in.copy()
+
+    order = np.argsort(theta_in)
+    theta_sorted = theta_in[order]
+    xi_p_sorted = xi_p_in[order]
+    xi_m_sorted = xi_m_in[order]
+    if len(theta_sorted) < 2:
+        raise ValueError(
+            "xi_theo needs at least 2 theta points to interpolate onto "
+            "different angular scales"
+        )
+    if theta_target.min() < theta_sorted[0] * (
+        1.0 - 1e-12
+    ) or theta_target.max() > theta_sorted[-1] * (1.0 + 1e-12):
+        raise ValueError(
+            f"Measured theta [{theta_target.min():.3g}, "
+            f"{theta_target.max():.3g}] arcmin falls outside theory grid "
+            f"[{theta_sorted[0]:.3g}, {theta_sorted[-1]:.3g}] arcmin"
+        )
+    log_target = np.log(theta_target)
+    log_grid = np.log(theta_sorted)
+    return (
+        np.interp(log_target, log_grid, xi_p_sorted),
+        np.interp(log_target, log_grid, xi_m_sorted),
+    )
 
 
 # MKDEBUG TODO: make class function
@@ -145,11 +220,22 @@ class LeakageScale:
 
     """
 
-    def __init__(self):
+    def __init__(self, xi_theo=None):
+        """Initialise scale-dependent leakage runner.
+
+        Parameters
+        ----------
+        xi_theo : tuple of array-like, optional
+            Caller-supplied theory ``(theta, xi_p, xi_m)`` arrays (``theta`` in
+            arcminutes or an ``astropy.units.Quantity``). When omitted,
+            :meth:`do_xi_sys` falls back to :func:`get_theo_xi` using
+            ``cs_util.cosmo``.
+        """
         # Set default parameters
         self.params_default()
         self.dat_shear = None
         self.dat_PSF = None
+        self.xi_theo = xi_theo
 
     def set_params_from_command_line(self, args):
         """Set Params From Command Line.
@@ -270,8 +356,8 @@ class LeakageScale:
             raise ValueError("No input shear catalogue given")
         if not self._params["input_path_PSF"]:
             raise ValueError("No input star/PSF catalogue given")
-        if not self._params["dndz_path"]:
-            raise ValueError("No input n(z) file given")
+        if not self._params["dndz_path"] and self.xi_theo is None:
+            raise ValueError("No input n(z) file or theory xi_pm given")
 
         if "verbose" not in self._params:
             self._params["verbose"] = False
@@ -1184,20 +1270,33 @@ class LeakageScale:
         # Write to disk
         self.save_alpha_matrix()
 
-    def do_xi_sys(self):
+    def do_xi_sys(self, xi_theo=None):
         """Do Xi Sys.
 
         Compute, plot, and save xi_sys function.
+
+        Parameters
+        ----------
+        xi_theo : tuple of array-like, optional
+            Optional ``(theta, xi_p, xi_m)`` theory arrays overriding
+            ``self.xi_theo`` (``theta`` in arcminutes or an
+            ``astropy.units.Quantity``). When neither is provided, falls back
+            to :func:`get_theo_xi` using ``cs_util.cosmo``.
 
         """
         # Compute xi_sys
         self.compute_xi_sys()
 
-        # Compute theoretical model for the 2PCF
-
-        # Treecorr output scales are in arc minutes
-        theta = self.r_corr_gp.meanr * units.arcmin
-        xi_p_theo, xi_m_theo = get_theo_xi(theta, self._params["dndz_path"])
+        # Obtain theoretical model for the 2PCF
+        theory = self.xi_theo if xi_theo is None else xi_theo
+        if theory is not None:
+            xi_p_theo, xi_m_theo = _evaluate_xi_theo(
+                theory, self.r_corr_gp.meanr
+            )
+        else:
+            # Standalone fallback: Treecorr output scales are in arcminutes
+            theta = self.r_corr_gp.meanr * units.arcmin
+            xi_p_theo, xi_m_theo = get_theo_xi(theta, self._params["dndz_path"])
 
         # Plot
         self.plot_xi_sys()
