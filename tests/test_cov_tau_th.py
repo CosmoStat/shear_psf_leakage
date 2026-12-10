@@ -105,16 +105,20 @@ def test_shot_noise():
         _element(cov, ("gal", "g", "2"), ("gal", "g", "2")),
         np.diag(gs.varxip),
         rtol=1e-3,
+        atol=0,
     )
     assert np.allclose(
         _element(cov, ("star", "0", "0"), ("star", "0", "0")),
         np.diag(ss.varxip),
         rtol=1e-3,
+        atol=0,
     )
     s = cov._sigma
     expected = (s["0", "2"] * s["2", "5"] + s["0", "5"] * s["2", "2"]) / ss.weight
     assert np.allclose(
-        _element(cov, ("star", "0", "2"), ("star", "2", "5")), np.diag(expected)
+        _element(cov, ("star", "0", "2"), ("star", "2", "5")),
+        np.diag(expected),
+        atol=0,
     )
 
 

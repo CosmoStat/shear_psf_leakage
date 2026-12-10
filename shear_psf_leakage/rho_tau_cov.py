@@ -161,13 +161,13 @@ class CovTauTh:
 
         self._set_densities(gal, star)
 
-        # TreeCorr's shot noise for unit variance per component of the fields.
+        # Shot noise for unit variance per component of the fields.
         gs = treecorr.GGCorrelation(**self._binning, **self._threads)
         gs.process(gal, star)
         ss = treecorr.GGCorrelation(**self._binning, **self._threads)
         ss.process(star)
         self._shot = {
-            "gal": gs.varxip / (gal.varg * star.varg),
+            "gal": 2.0 * np.sum(gal.w**2) / np.sum(gal.w) / gs.weight,
             "star": 1.0 / ss.weight,
         }
 
@@ -223,8 +223,11 @@ class CovTauTh:
 
     @staticmethod
     def _zero_lag(a, b):
-        """Covariance per component ``<a1 b1 + a2 b2> / 2`` of two fields on the same points."""
-        return float(0.5 * np.average(a.g1 * b.g1 + a.g2 * b.g2, weights=a.w))
+        """Covariance per component ``<a1 b1 + a2 b2> / 2`` of two fields on the same points.
+
+        A point enters the covariance of a weighted mean with its squared weight.
+        """
+        return float(0.5 * np.average(a.g1 * b.g1 + a.g2 * b.g2, weights=a.w**2))
 
     def _measure(self, *cats):
         """``((r, xi_plus), (r, xi_minus))`` over the range the covariance integrals need."""
