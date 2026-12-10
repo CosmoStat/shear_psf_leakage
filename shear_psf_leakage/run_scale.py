@@ -57,44 +57,17 @@ def get_theo_xi(theta, dndz_path):
 
 
 def _evaluate_xi_theo(xi_theo, theta_arcmin):
-    """Evaluate caller-supplied theory ``(theta, xi_p, xi_m)`` at ``theta_arcmin``.
-
-    Parameters
-    ----------
-    xi_theo : tuple of array-like
-        ``(theta, xi_p, xi_m)`` where ``theta`` is in arcminutes (or an
-        ``astropy.units.Quantity`` convertible to arcminutes) and ``xi_p``,
-        ``xi_m`` are 1D arrays of matching length.
-    theta_arcmin : array-like
-        Target angular scales in arcminutes.
-
-    Returns
-    -------
-    tuple of numpy.ndarray
-        ``(xi_p, xi_m)`` evaluated at ``theta_arcmin``.
-    """
-    if len(xi_theo) != 3:
-        raise ValueError(
-            "xi_theo must be a 3-tuple (theta, xi_p, xi_m), "
-            f"got length {len(xi_theo)}"
-        )
-    theta_raw, xi_p_raw, xi_m_raw = xi_theo
-    if hasattr(theta_raw, "to_value"):
-        theta_in = np.asarray(theta_raw.to_value(units.arcmin), dtype=float)
-    else:
-        theta_in = np.asarray(theta_raw, dtype=float)
-    xi_p_in = np.asarray(xi_p_raw, dtype=float)
-    xi_m_in = np.asarray(xi_m_raw, dtype=float)
-
-    if theta_in.ndim != 1 or xi_p_in.ndim != 1 or xi_m_in.ndim != 1:
-        raise ValueError("xi_theo arrays (theta, xi_p, xi_m) must be 1D")
+    """Evaluate caller-supplied ``(theta, xi_p, xi_m)`` (arcmin) at ``theta_arcmin``."""
+    theta_in, xi_p_in, xi_m_in = (np.asarray(a, dtype=float) for a in xi_theo)
     if (
-        not (len(theta_in) == len(xi_p_in) == len(xi_m_in))
+        theta_in.ndim != 1
+        or xi_p_in.shape != theta_in.shape
+        or xi_m_in.shape != theta_in.shape
         or len(theta_in) == 0
     ):
         raise ValueError(
-            "xi_theo arrays (theta, xi_p, xi_m) must be non-empty and "
-            "have matching lengths"
+            "xi_theo arrays (theta, xi_p, xi_m) must be non-empty 1D arrays "
+            "of matching length"
         )
     if np.any(theta_in <= 0):
         raise ValueError("xi_theo theta values must be strictly positive")
@@ -106,28 +79,15 @@ def _evaluate_xi_theo(xi_theo, theta_arcmin):
         return xi_p_in.copy(), xi_m_in.copy()
 
     order = np.argsort(theta_in)
-    theta_sorted = theta_in[order]
-    xi_p_sorted = xi_p_in[order]
-    xi_m_sorted = xi_m_in[order]
-    if len(theta_sorted) < 2:
-        raise ValueError(
-            "xi_theo needs at least 2 theta points to interpolate onto "
-            "different angular scales"
-        )
-    if theta_target.min() < theta_sorted[0] * (
-        1.0 - 1e-12
-    ) or theta_target.max() > theta_sorted[-1] * (1.0 + 1e-12):
+    theta_s, xi_p_s, xi_m_s = theta_in[order], xi_p_in[order], xi_m_in[order]
+    if theta_target.min() < theta_s[0] or theta_target.max() > theta_s[-1]:
         raise ValueError(
             f"Measured theta [{theta_target.min():.3g}, "
             f"{theta_target.max():.3g}] arcmin falls outside theory grid "
-            f"[{theta_sorted[0]:.3g}, {theta_sorted[-1]:.3g}] arcmin"
+            f"[{theta_s[0]:.3g}, {theta_s[-1]:.3g}] arcmin"
         )
-    log_target = np.log(theta_target)
-    log_grid = np.log(theta_sorted)
-    return (
-        np.interp(log_target, log_grid, xi_p_sorted),
-        np.interp(log_target, log_grid, xi_m_sorted),
-    )
+    log_t, log_g = np.log(theta_target), np.log(theta_s)
+    return np.interp(log_t, log_g, xi_p_s), np.interp(log_t, log_g, xi_m_s)
 
 
 # MKDEBUG TODO: make class function
@@ -226,10 +186,9 @@ class LeakageScale:
         Parameters
         ----------
         xi_theo : tuple of array-like, optional
-            Caller-supplied theory ``(theta, xi_p, xi_m)`` arrays (``theta`` in
-            arcminutes or an ``astropy.units.Quantity``). When omitted,
-            :meth:`do_xi_sys` falls back to :func:`get_theo_xi` using
-            ``cs_util.cosmo``.
+            Caller-supplied theory ``(theta, xi_p, xi_m)`` arrays with
+            ``theta`` in arcminutes. When omitted, :meth:`do_xi_sys` falls back
+            to :func:`get_theo_xi` using ``cs_util.cosmo``.
         """
         # Set default parameters
         self.params_default()
@@ -1278,10 +1237,9 @@ class LeakageScale:
         Parameters
         ----------
         xi_theo : tuple of array-like, optional
-            Optional ``(theta, xi_p, xi_m)`` theory arrays overriding
-            ``self.xi_theo`` (``theta`` in arcminutes or an
-            ``astropy.units.Quantity``). When neither is provided, falls back
-            to :func:`get_theo_xi` using ``cs_util.cosmo``.
+            Optional ``(theta, xi_p, xi_m)`` theory arrays (``theta`` in
+            arcminutes) overriding ``self.xi_theo``. When neither is provided,
+            falls back to :func:`get_theo_xi` using ``cs_util.cosmo``.
 
         """
         # Compute xi_sys
