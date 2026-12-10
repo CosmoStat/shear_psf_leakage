@@ -159,7 +159,7 @@ def test_compute_mt_factor_of_2_and_star_mixed_term():
         xi_minus=lambda x: np.zeros_like(x, dtype=float),
     )
     # Override rho_0 interpolator with a constant so integral over [0, pi] is exact = pi * rho_const
-    cov.component_dict["00"]["bc"]["p"] = lambda x: np.full_like(x, rho_const, dtype=float)
+    cov._corr[("0", "0")].p = lambda x: np.full_like(x, rho_const, dtype=float)
 
     mt_gal_only = cov.compute_mt("00", include_star_mt=False)
     expected_gal = cov.sigma_e * rho_const / (cov.A * cov.n_e)

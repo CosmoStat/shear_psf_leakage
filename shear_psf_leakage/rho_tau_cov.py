@@ -1,17 +1,22 @@
 """
-Semi-analytical Gaussian covariance of the tau statistics used to propagate
-PSF systematics into weak-lensing two-point correlations.
+Semi-analytical Gaussian covariance of the rho and tau statistics used to
+propagate PSF systematics into weak-lensing two-point correlations, and the
+covariance of the residual ``tau - rho @ theta`` of the PSF-leakage fit.
 
-The three PSF star fields are:
-- ``"0"``: PSF model ellipticity ``p``, paired with galaxies in ``tau_0 = <e_gal, p>``
-- ``"2"``: PSF ellipticity residual ``de = e_star - p``, in ``tau_2 = <e_gal, de>``
-- ``"5"``: PSF size-residual spin-2 field ``q = e_star * (T_star - T_PSF) / T_star``,
-  in ``tau_5 = <e_gal, q>``
+Fields are labelled:
+- ``"g"``: galaxy ellipticity ``e_gal``
+- ``"0"``: PSF model ellipticity ``p`` (``tau_0 = <e_gal, p>``)
+- ``"2"``: PSF ellipticity residual ``de = e_star - p`` (``tau_2 = <e_gal, de>``)
+- ``"5"``: PSF size-residual spin-2 field ``q = e_star * (T_star - T_PSF) / T_star``
+  (``tau_5 = <e_gal, q>``)
 
-Covariance blocks are indexed by pairs of these labels: ``"00"``, ``"22"``, ``"55"``
-for the auto-covariances of ``tau_0``, ``tau_2``, ``tau_5``, and ``"02"``, ``"05"``,
-``"25"`` for the cross-covariances ``Cov(tau_0, tau_2)``, ``Cov(tau_0, tau_5)``,
-and ``Cov(tau_2, tau_5)``.
+A statistic is a pair of labels: ``tau_0 = ("g", "0")``, ``tau_2 = ("g", "2")``,
+``tau_5 = ("g", "5")``, ``rho_0 = ("0", "0")``, ``rho_1 = ("2", "2")``,
+``rho_2 = ("0", "2")``, ``rho_3 = ("5", "5")``, ``rho_4 = ("2", "5")``,
+``rho_5 = ("0", "5")``. In the per-component ``CovTauTh`` methods, two-character
+keys ``"00"``, ``"02"``, ``"05"``, ``"22"``, ``"25"``, ``"55"`` label the blocks
+``Cov(tau_0, tau_0)``, ``Cov(tau_0, tau_2)``, ``Cov(tau_0, tau_5)``,
+``Cov(tau_2, tau_2)``, ``Cov(tau_2, tau_5)``, and ``Cov(tau_5, tau_5)``.
 
 Author: Sacha Guerrini
 """
@@ -21,12 +26,46 @@ import os
 import healpy as hp
 import numpy as np
 import scipy.integrate as integrate
+import scipy.optimize as optimize
 import treecorr
 from astropy.io import fits
 
+STAR_FIELDS = ("0", "2", "5")
+RHO_STATS = (("0", "0"), ("2", "2"), ("0", "2"), ("5", "5"), ("2", "5"), ("0", "5"))
+
+
+def _key(a, b):
+    """Canonical key of the field pair ``(a, b)``: galaxy first, star labels sorted."""
+    return (a, b) if (a == "g" or (b != "g" and a <= b)) else (b, a)
+
+
+class _Corr:
+    """xi_+ and xi_- of a field pair, with the constant floor of xi_+ from the field means.
+
+    ``const`` is that floor as a function of separation: the constant, over the
+    separations where the xi_+ interpolator is defined.
+    """
+
+    def __init__(self, plus, minus, floor=0.0, const=None):
+        self.p, self.m, self.floor = plus, minus, floor
+        if const is None:
+            support = getattr(plus, "support", lambda x: np.ones_like(np.asarray(x, dtype=float)))
+            const = lambda x: floor * support(x)  # noqa: E731
+        self.const = const
+
+    @staticmethod
+    def combine(terms):
+        """Linear combination ``sum_k c_k corr_k`` of ``(c_k, corr_k)`` terms."""
+        return _Corr(
+            lambda x: sum(c * f.p(x) for c, f in terms),
+            lambda x: sum(c * f.m(x) for c, f in terms),
+            sum(c * f.floor for c, f in terms),
+            lambda x: sum(c * f.const(x) for c, f in terms),
+        )
+
 
 def _make_interp(bins, values, extrap_small=True):
-    """Build a piecewise-linear interpolator over ``bins``.
+    """Build a piecewise-linear interpolator over ``bins`` with a ``.support`` mask.
 
     Holds ``values[0]`` below ``min(bins)`` when ``extrap_small=True`` (else
     ``0``), and returns ``0`` above ``max(bins)``.
@@ -35,8 +74,18 @@ def _make_interp(bins, values, extrap_small=True):
     values = np.asarray(values, dtype=float)
     order = np.argsort(bins)
     bins, values = bins[order], values[order]
+    b0, b1 = float(bins[0]), float(bins[-1])
     left = float(values[0]) if extrap_small else 0.0
-    return lambda x: np.interp(x, bins, values, left=left, right=0.0)
+
+    def func(x):
+        return np.interp(x, bins, values, left=left, right=0.0)
+
+    def support(x):
+        x_arr = np.asarray(x, dtype=float)
+        return ((x_arr <= b1) & ((x_arr >= b0) | extrap_small)).astype(float)
+
+    func.support = support
+    return func
 
 
 def _coerce_interpolator(spec, extrap_small=True):
@@ -239,30 +288,46 @@ class CovTauTh:
         gg.process(dummy_cat, dummy_cat)
         self.bins = gg.meanr
 
-        tau_itps = {
-            "0": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
-            "2": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
-            "5": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
+        self.fields = STAR_FIELDS if self.use_eta else STAR_FIELDS[:2]
+        self.rho_stats_order = RHO_STATS if self.use_eta else RHO_STATS[:3]
+        cats = {"0": self.psf, "2": self.psf_error, "5": self.size_error}
+        rho_itp = {
+            ("0", "0"): (self.rho_0_p_itp, self.rho_0_m_itp),
+            ("2", "2"): (self.rho_1_p_itp, self.rho_1_m_itp),
+            ("0", "2"): (self.rho_2_p_itp, self.rho_2_m_itp),
+            ("5", "5"): (self.rho_3_p_itp, self.rho_3_m_itp),
+            ("2", "5"): (self.rho_4_p_itp, self.rho_4_m_itp),
+            ("0", "5"): (self.rho_5_p_itp, self.rho_5_m_itp),
         }
-        rho_itps = {
-            "00": ({"p": self.rho_0_p_itp, "m": self.rho_0_m_itp}, self.sigma_00),
-            "22": ({"p": self.rho_1_p_itp, "m": self.rho_1_m_itp}, self.sigma_22),
-            "55": ({"p": self.rho_3_p_itp, "m": self.rho_3_m_itp}, self.sigma_55),
-            "02": ({"p": self.rho_2_p_itp, "m": self.rho_2_m_itp}, self.sigma_02),
-            "05": ({"p": self.rho_5_p_itp, "m": self.rho_5_m_itp}, self.sigma_05),
-            "25": ({"p": self.rho_4_p_itp, "m": self.rho_4_m_itp}, self.sigma_25),
+        tau_itp = {
+            "0": (self.tau_0_p_itp, self.tau_0_m_itp),
+            "2": (self.tau_2_p_itp, self.tau_2_m_itp),
+            "5": (self.tau_5_p_itp, self.tau_5_m_itp),
         }
-        self._sn_cache = {}
-        self.component_dict = {
-            key: {
-                "eb": tau_itps[key[0]],
-                "ec": tau_itps[key[1]],
-                "bc": rho_itp,
-                "sigma_bc": sigma_bc,
-                "diag_pair": (key[0] * 2, key[1] * 2),
-            }
-            for key, (rho_itp, sigma_bc) in rho_itps.items()
+        sigma = {
+            ("0", "0"): self.sigma_00,
+            ("2", "2"): self.sigma_22,
+            ("0", "2"): self.sigma_02,
+            ("5", "5"): self.sigma_55,
+            ("2", "5"): self.sigma_25,
+            ("0", "5"): self.sigma_05,
         }
+        mean = {f: np.array([np.mean(cats[f].g1), np.mean(cats[f].g2)]) for f in self.fields}
+        self._corr = {("g", "g"): _Corr(self.xi_plus_itp, self.xi_minus_itp)}
+        self._sigma = {("g", "g"): self.sigma_e}
+        for f in self.fields:
+            self._corr[("g", f)] = _Corr(*tau_itp[f])
+        # Zero-lag covariance of the star fields about their means: the shot noise
+        # of rho, as TreeCorr's own shot noise uses the variance about the mean.
+        self._sigma_cen = {}
+        for a, b in self.rho_stats_order:
+            floor = float(mean[a] @ mean[b])
+            self._corr[(a, b)] = _Corr(*rho_itp[(a, b)], floor=floor)
+            self._sigma[(a, b)] = sigma[(a, b)]
+            self._sigma_cen[(a, b)] = sigma[(a, b)] - 0.5 * floor
+        self._varg = {f: cats[f].varg for f in self.fields}
+        self._density = {"g": self.n_e, "s": self.n_star}
+        self._sn_unit = {}
 
     def params_default(self):
         """
@@ -472,9 +537,202 @@ class CovTauTh:
             meanr, xip if type == "plus" else xim, extrap_small=self.extrap_small
         )
 
+    # ------------------------------------------------------------------
+    # Field-pair tables
+    # ------------------------------------------------------------------
+    def _corr_of(self, a, b, theta=None):
+        """Correlation functions of the field pair ``(a, b)``.
+
+        With ``theta`` (one leakage coefficient per star field), every correlation
+        involving the galaxies is the one the leakage model ``e = shear +
+        sum_b theta_b f_b`` implies: ``tau_c = sum_b theta_b rho_bc`` and
+        ``xi_gg = xi_shear + sum_bb' theta_b theta_b' rho_bb'``.
+        """
+        key = _key(a, b)
+        if theta is None or "g" not in key:
+            return self._corr[key]
+        th = dict(zip(self.fields, theta))
+        if key == ("g", "g"):
+            return _Corr.combine(
+                [(1.0, self._corr[key])]
+                + [
+                    (th[x] * th[y], self._corr[_key(x, y)])
+                    for x in self.fields
+                    for y in self.fields
+                ]
+            )
+        return _Corr.combine([(th[x], self._corr[_key(x, key[1])]) for x in self.fields])
+
+    def _noise(self, a, b, include_star_mt=True):
+        """Point-sampling noise ``sigma_ab / n`` of two fields on the same positions."""
+        if (a == "g") != (b == "g"):
+            return 0.0
+        if a != "g" and not include_star_mt:
+            return 0.0
+        return self._sigma[_key(a, b)] / self._density["g" if a == "g" else "s"]
+
+    def _fit_binning(self):
+        gg_kwargs = dict(
+            nbins=self.treecorr_config["nbins"],
+            min_sep=self.treecorr_config["min_sep"],
+            max_sep=self.treecorr_config["max_sep"],
+            sep_units=self.treecorr_config["sep_units"],
+        )
+        if self._num_threads is not None:
+            gg_kwargs["num_threads"] = self._num_threads
+        return gg_kwargs
+
+    def _shot_noise_unit(self, kind):
+        """Shot noise per bin for unit star-field variance.
+
+        ``"gs"``: TreeCorr's galaxy-star shot noise of ``tau_0`` divided by its
+        variance of the PSF ellipticity, so that TreeCorr's shot noise of
+        ``tau_b`` is ``unit * varg_b``. ``"ss"``: one over the number of star
+        pairs, so that the shot noise of ``(rho_ab, rho_cd)`` is
+        ``unit * (sigma_ac sigma_bd + sigma_ad sigma_bc)``.
+        """
+        if kind not in self._sn_unit:
+            gg = treecorr.GGCorrelation(**self._fit_binning())
+            if kind == "gs":
+                gg.process(self.gal, self.psf)
+                self._sn_unit[kind] = gg.varxip / self._varg["0"]
+            else:
+                gg.process(self.psf)
+                self._sn_unit[kind] = 1.0 / gg.weight
+        return self._sn_unit[kind]
+
+    # ------------------------------------------------------------------
+    # Covariance terms of two statistics (a, b) and (c, d)
+    # ------------------------------------------------------------------
+    def _sn(self, stat1, stat2, **kwargs):
+        """Shot-noise term."""
+        (a, b), (c, d) = stat1, stat2
+        n = len(self.bins)
+        is_tau1, is_tau2 = a == "g", c == "g"
+        if is_tau1 != is_tau2:
+            return np.zeros((n, n))
+        if is_tau1:
+            # TreeCorr's pair-weighted shot noise on the diagonal blocks; the cross
+            # blocks, on shared star positions, scale it by the zero-lag star-field
+            # correlation coefficient.
+            if b != d and not kwargs.get("include_cross_sn", True):
+                return np.zeros((n, n))
+            s = self._sigma
+            corr = 1.0 if b == d else s[_key(b, d)] / np.sqrt(s[(b, b)] * s[(d, d)])
+            return np.diag(
+                corr * self._shot_noise_unit("gs") * np.sqrt(self._varg[b] * self._varg[d])
+            )
+        s = self._sigma_cen
+        return np.diag(
+            self._shot_noise_unit("ss")
+            * (s[_key(a, c)] * s[_key(b, d)] + s[_key(a, d)] * s[_key(b, c)])
+        )
+
+    def _mt(self, stat1, stat2, theta=None, **kwargs):
+        """Mixed term: point-sampling noise of one field pair times xi_+ of the other."""
+        (a, b), (c, d) = stat1, stat2
+        include_star_mt = kwargs.get("include_star_mt", True)
+        nbin_ang = kwargs.get("nbin_ang", 129)
+        phi = np.linspace(0.0, np.pi, nbin_ang)
+        bi = self.bins[:, None, None]
+        bj = self.bins[None, :, None]
+        y = np.sqrt(
+            np.maximum(bi**2 + bj**2 - 2.0 * bi * bj * np.cos(phi[None, None, :]), 0.0)
+        )
+        mt = np.zeros((len(self.bins), len(self.bins)))
+        for (x1, x2), (u1, u2) in (
+            ((a, c), (b, d)),
+            ((b, d), (a, c)),
+            ((a, d), (b, c)),
+            ((b, c), (a, d)),
+        ):
+            if (x1 == "g") != (x2 == "g") or (x1 != "g" and not include_star_mt):
+                continue
+            noise = self._noise(x1, x2, include_star_mt)
+            corr_u = self._corr_of(u1, u2, theta)
+            term = integrate.simpson(corr_u.p(y), x=phi, axis=-1) * noise
+            # A constant star-field mean does not fluctuate: remove the mean-times-mean
+            # part of the star-side mixed term.
+            if x1 != "g":
+                floor_x = self._corr[_key(x1, x2)].floor
+                if floor_x != 0.0 and corr_u.floor != 0.0:
+                    term = term - integrate.simpson(corr_u.const(y), x=phi, axis=-1) * (
+                        0.5 * floor_x / self.n_star
+                    )
+            mt = mt + term / (np.pi * self.A)
+        return mt
+
+    def _cv_pairs(self, stat1, stat2, theta, measured_tau_squared):
+        """The two products of correlation functions of the cosmic-variance term.
+
+        A product of two measured galaxy-star correlations is kept only if
+        ``measured_tau_squared`` is true: the square of a noisy ``tau`` adds
+        spurious variance.
+        """
+        (a, b), (c, d) = stat1, stat2
+        pairs = []
+        for (x1, x2), (y1, y2) in (((a, c), (b, d)), ((b, c), (a, d))):
+            tau_squared = ((x1 == "g") != (x2 == "g")) and ((y1 == "g") != (y2 == "g"))
+            if tau_squared and theta is None and not measured_tau_squared:
+                continue
+            pairs.append((self._corr_of(x1, x2, theta), self._corr_of(y1, y2, theta)))
+        return pairs
+
+    def _cv(self, stat1, stat2, theta=None, **kwargs):
+        """Cosmic-variance term, xi_+ and (unless ``compute_minus`` is false) xi_- parts."""
+        n = len(self.bins)
+        cv = np.zeros((n, n))
+        for f1, f2 in self._cv_pairs(stat1, stat2, theta, kwargs.get("include_cv_tau_plus", False)):
+            # The product is symmetric in the two angular bins; the quadrature is not.
+            product = self._compute_cv_plus(f1.p, f2.p, **kwargs)
+            cv = cv + 0.5 * (product + product.T)
+            # A constant does not fluctuate: remove the floor-times-floor part of the
+            # same quadrature.
+            if f1.floor != 0.0 and f2.floor != 0.0:
+                floors = self._compute_cv_plus(f1.const, f2.const, **kwargs)
+                cv = cv - 0.5 * (floors + floors.T)
+        if kwargs.get("compute_minus", True):
+            for f1, f2 in self._cv_pairs(stat1, stat2, theta, kwargs.get("include_cv_tau_minus", True)):
+                cv = cv + self._compute_cv_minus(f1.m, f2.m, **kwargs)
+        return cv
+
+    def cov_block(self, stat1, stat2, theta=None, **kwargs):
+        """Gaussian covariance of xi_+ of two statistics, shape ``(nbins, nbins)``.
+
+        Parameters
+        ----------
+        stat1, stat2 : tuple of str
+            Field pairs, e.g. ``("g", "2")`` for ``tau_2`` or ``("2", "2")`` for
+            ``rho_1``; a ``tau`` has the galaxy first.
+        theta : array_like, optional
+            Leakage coefficients, one per star field. When given, the galaxy
+            correlations are those of the leakage model (see ``_corr_of``) and all
+            cosmic-variance products are kept.
+        **kwargs
+            The keyword arguments of ``build_cov``.
+        """
+        return (
+            self._sn(stat1, stat2, **kwargs)
+            + self._mt(stat1, stat2, theta, **kwargs)
+            + self._cv(stat1, stat2, theta, **kwargs)
+        )
+
+    # ------------------------------------------------------------------
+    # Assembled covariances
+    # ------------------------------------------------------------------
+    def _assemble(self, stats, theta=None, **kwargs):
+        n = len(self.bins)
+        cov = np.zeros((len(stats) * n, len(stats) * n))
+        for i, s1 in enumerate(stats):
+            for j, s2 in enumerate(stats[i:], start=i):
+                block = self.cov_block(s1, s2, theta, **kwargs)
+                cov[i * n : (i + 1) * n, j * n : (j + 1) * n] = block
+                cov[j * n : (j + 1) * n, i * n : (i + 1) * n] = block.T
+        return cov
+
     def build_cov(self, **kwargs):
         """
-        Compute the full semi-analytical covariance matrix of the tau statistics.
+        Compute the semi-analytical covariance matrix of the tau statistics.
 
         Keyword Arguments
         -----------------
@@ -483,6 +741,8 @@ class CovTauTh:
         include_cv_tau_plus : bool, optional
             Include the ``tau_+ * tau_+`` cosmic-variance term (default ``False``, since
             integrating noisy empirical ``tau_hat^2`` injects spurious variance).
+        include_cv_tau_minus : bool, optional
+            Include the ``tau_- * tau_-`` cosmic-variance term (default ``True``).
         include_star_mt : bool, optional
             Include the star-side mixed term ``sigma_bc / (pi A n_star) * int xi_+``
             (default ``True``).
@@ -501,35 +761,145 @@ class CovTauTh:
             Covariance matrix of shape ``(3*nbins, 3*nbins)`` when ``use_eta`` is ``True``
             or ``(2*nbins, 2*nbins)`` otherwise.
         """
-        cov_00 = self.compute_00_comp(**kwargs)
-        cov_02 = self.compute_02_comp(**kwargs)
-        cov_22 = self.compute_22_comp(**kwargs)
-        if self.use_eta:
-            cov_05 = self.compute_05_comp(**kwargs)
-            cov_25 = self.compute_25_comp(**kwargs)
-            cov_55 = self.compute_55_comp(**kwargs)
-            return np.block(
-                [
-                    [cov_00, cov_02, cov_05],
-                    [cov_02.T, cov_22, cov_25],
-                    [cov_05.T, cov_25.T, cov_55],
-                ]
-            )
-        return np.block([[cov_00, cov_02], [cov_02.T, cov_22]])
+        return self._assemble([("g", f) for f in self.fields], **kwargs)
+
+    def build_joint_cov(self, theta=None, **kwargs):
+        """
+        Compute the semi-analytical joint covariance of the rho and tau statistics.
+
+        The data vector is ordered ``[rho_0 .. rho_5, tau_0, tau_2, tau_5]``
+        (``[rho_0, rho_1, rho_2, tau_0, tau_2]`` without eta), each with ``nbins``
+        angular bins. The three kinds of block are ``Cov(rho, rho)``,
+        ``Cov(rho, tau)`` and ``Cov(tau, tau)``.
+
+        The cosmic-variance terms of the ``rho`` blocks integrate the measured star
+        correlations out to 1000 arcmin. For a star field whose correlation has not
+        decayed by then (the PSF ellipticity), those terms depend on the large-scale
+        cutoff. The leakage fit does not depend on them: in ``tau - rho @ theta``
+        the terms the statistics share cancel, and ``residual_cov_terms`` contains
+        none of them.
+
+        Parameters
+        ----------
+        theta : array_like, optional
+            Leakage coefficients ``(alpha, beta[, eta])``. When given, the covariance
+            is that of the leakage model at ``theta``, and the covariance of
+            ``tau - rho @ theta`` contracted from it equals
+            ``build_residual_cov(theta)``. When ``None``, the measured ``tau`` and the
+            supplied galaxy ``xi_pm`` are used.
+        **kwargs
+            The keyword arguments of ``build_cov``.
+        """
+        stats = list(self.rho_stats_order) + [("g", f) for f in self.fields]
+        return self._assemble(stats, theta, **kwargs)
+
+    def rho_design(self):
+        """Linear map from the rho block of ``build_joint_cov``'s vector, times theta, to tau.
+
+        Returns ``D`` of shape ``(nfield, nfield * nbins, nrho * nbins)`` with
+        ``(rho @ theta)_tau = sum_b theta_b D[b] @ rho``.
+        """
+        n, nf = len(self.bins), len(self.fields)
+        out = np.zeros((nf, nf * n, len(self.rho_stats_order) * n))
+        for ib, b in enumerate(self.fields):
+            for ic, c in enumerate(self.fields):
+                k = self.rho_stats_order.index(_key(b, c))
+                out[ib, ic * n : (ic + 1) * n, k * n : (k + 1) * n] = np.eye(n)
+        return out
+
+    def residual_cov_terms(self, noisy_templates=None, **kwargs):
+        """
+        Terms of the covariance of the leakage-fit residual ``tau - rho @ theta``.
+
+        The fit models ``tau_c = sum_b theta_b rho_bc``. The template ``rho_bc``
+        is the star-star estimate of the correlation between the PSF field ``b``
+        at the galaxies and the star field ``c``. Everything the two share (the
+        realisation of the PSF fields) cancels in the residual, which leaves
+
+            V(theta) = V0 + sum_bb' theta_b theta_b' W[b, b'],
+
+        with ``V0`` the tau covariance for galaxies uncorrelated with the star
+        fields (shear and shape noise only), and ``W`` the noise of the templates:
+        their first field is sampled at the star positions, with the stars' noise,
+
+            W[b, b'][(c, c')] = sigma_bb' / (pi A n_star) int rho_cc'
+                                + (sigma_bb' sigma_cc' + sigma_bc' sigma_b'c) / N_pairs.
+
+        Parameters
+        ----------
+        noisy_templates : sequence of str, optional
+            Star fields whose template is a star-star rho (default: all). A field
+            whose template is measured at the galaxy positions (for example the
+            PSF ellipticity ``"0"`` correlated from the galaxy positions) carries no
+            template noise and is left out.
+        **kwargs
+            The keyword arguments of ``build_cov``.
+
+        Returns
+        -------
+        v0 : numpy.ndarray, shape ``(nfield * nbins, nfield * nbins)``
+        w : numpy.ndarray, shape ``(nfield, nfield, nfield * nbins, nfield * nbins)``
+        """
+        noisy = self.fields if noisy_templates is None else noisy_templates
+        v0 = self.build_cov(
+            **{**kwargs, "include_cv_tau_plus": False, "include_cv_tau_minus": False}
+        )
+        n, nf = len(self.bins), len(self.fields)
+        nbin_ang = kwargs.get("nbin_ang", 129)
+        phi = np.linspace(0.0, np.pi, nbin_ang)
+        bi = self.bins[:, None, None]
+        bj = self.bins[None, :, None]
+        y = np.sqrt(
+            np.maximum(bi**2 + bj**2 - 2.0 * bi * bj * np.cos(phi[None, None, :]), 0.0)
+        )
+        include_star_mt = kwargs.get("include_star_mt", True)
+        unit = self._shot_noise_unit("ss")
+        s = lambda a, b: self._sigma_cen[_key(a, b)]  # noqa: E731
+        w = np.zeros((nf, nf, nf * n, nf * n))
+        for ic, c in enumerate(self.fields):
+            for jc, cp in enumerate(self.fields):
+                corr_c = self._corr[_key(c, cp)]
+                rho_int = integrate.simpson(corr_c.p(y), x=phi, axis=-1)
+                const_int = (
+                    integrate.simpson(corr_c.const(y), x=phi, axis=-1)
+                    if corr_c.floor != 0.0
+                    else 0.0
+                )
+                for ib, b in enumerate(self.fields):
+                    for jb, bp in enumerate(self.fields):
+                        if b not in noisy or bp not in noisy:
+                            continue
+                        if include_star_mt:
+                            mt_w = rho_int * self._noise(b, bp, include_star_mt)
+                            floor_b = self._corr[_key(b, bp)].floor
+                            if floor_b != 0.0 and corr_c.floor != 0.0:
+                                mt_w = mt_w - const_int * (0.5 * floor_b / self.n_star)
+                            mt_w = mt_w / (np.pi * self.A)
+                        else:
+                            mt_w = 0.0
+                        w[ib, jb, ic * n : (ic + 1) * n, jc * n : (jc + 1) * n] = mt_w + np.diag(
+                            unit
+                            * (
+                                s(b, bp) * s(c, cp)
+                                + 0.5 * (s(b, cp) * s(bp, c) + s(bp, cp) * s(b, c))
+                            )
+                        )
+        return v0, w
+
+    def build_residual_cov(self, theta, noisy_templates=None, **kwargs):
+        """Covariance of ``tau - rho @ theta`` at ``theta``; see ``residual_cov_terms``."""
+        v0, w = self.residual_cov_terms(noisy_templates, **kwargs)
+        return residual_cov(theta, v0, w)
+
+    # ------------------------------------------------------------------
+    # Per-component interface of the tau covariance
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _tau_stats(component):
+        return ("g", component[0]), ("g", component[1])
 
     def _compute_comp(self, component, **kwargs):
-        cov = (
-            self.compute_sn(component, **kwargs)
-            + self.compute_mt(component, **kwargs)
-            + self.compute_cv_rho_plus(component, **kwargs)
-        )
-        if kwargs.get("include_cv_tau_plus", False):
-            cov = cov + self.compute_cv_tau_plus(component, **kwargs)
-        if kwargs.get("compute_minus", True):
-            cov = cov + self.compute_cv_minus(component, **kwargs)
-        if component in ("00", "22", "55"):
-            cov = 0.5 * (cov + cov.T)
-        return cov
+        return self.cov_block(*self._tau_stats(component), **kwargs)
 
     def compute_00_comp(self, **kwargs):
         """Compute the auto-covariance block for ``tau_0``."""
@@ -555,96 +925,46 @@ class CovTauTh:
         """Compute the auto-covariance block for ``tau_5``."""
         return self._compute_comp("55", **kwargs)
 
-    def _compute_diag_sn(self, component):
-        if component in self._sn_cache:
-            return self._sn_cache[component]
-        gg_kwargs = dict(
-            nbins=self.treecorr_config["nbins"],
-            min_sep=self.treecorr_config["min_sep"],
-            max_sep=self.treecorr_config["max_sep"],
-            sep_units=self.treecorr_config["sep_units"],
-        )
-        if self._num_threads is not None:
-            gg_kwargs["num_threads"] = self._num_threads
-        tau = treecorr.GGCorrelation(**gg_kwargs)
-        star_cat = {"00": self.psf, "22": self.psf_error, "55": self.size_error}[
-            component
-        ]
-        tau.process(self.gal, star_cat)
-        n = len(self.bins)
-        sn = tau.cov[:n, :n].copy()
-        self._sn_cache[component] = sn
-        return sn
-
     def compute_sn(self, component, **kwargs):
         """
-        Compute the shot-noise covariance block for ``component``.
+        Compute the shot-noise covariance block of the tau pair ``component``.
 
-        For auto-covariance blocks (``"00"`` for ``tau_0``, ``"22"`` for ``tau_2``,
-        ``"55"`` for ``tau_5``), this is TreeCorr's pair-weighted shot noise.
-        For cross-covariance blocks (``"02"`` for ``(tau_0, tau_2)``, ``"05"`` for
-        ``(tau_0, tau_5)``, ``"25"`` for ``(tau_2, tau_5)``) on shared star
-        positions, it scales the geometric mean of the diagonal shot noises by
-        the zero-lag correlation coefficient of the two PSF star fields.
+        TreeCorr's pair-weighted shot noise of ``tau_0``, scaled by the zero-lag
+        covariance of the two star fields on their shared positions.
         """
-        assert component in self.component_dict.keys(), (
-            "The component must be in the following list: %s"
-            % self.component_dict.keys()
-        )
-
-        if component in ("00", "22", "55"):
-            return self._compute_diag_sn(component)
-
-        if not kwargs.get("include_cross_sn", True):
-            return np.zeros((len(self.bins), len(self.bins)))
-
-        ka, kb = self.component_dict[component]["diag_pair"]
-        sn_a = self._compute_diag_sn(ka)
-        sn_b = self._compute_diag_sn(kb)
-        sig_ab = self.component_dict[component]["sigma_bc"]
-        sig_aa = self.component_dict[ka]["sigma_bc"]
-        sig_bb = self.component_dict[kb]["sigma_bc"]
-        denom = np.sqrt(max(sig_aa * sig_bb, 0.0))
-        if denom == 0.0:
-            return np.zeros((len(self.bins), len(self.bins)))
-        corr = sig_ab / denom
-        return corr * np.diag(np.sqrt(np.diag(sn_a) * np.diag(sn_b)))
+        return self._sn(*self._tau_stats(component), **kwargs)
 
     def compute_mt(self, component, **kwargs):
         """
         Compute the mixed-term (galaxy shape noise x rho + star noise x xi_+)
-        covariance block for ``component``.
+        covariance block of the tau pair ``component``.
         """
-        assert component in self.component_dict.keys(), (
-            "The component must be in the following list: %s"
-            % self.component_dict.keys()
-        )
-        correlator_bc = self.component_dict[component]["bc"]
-        sigma_bc = self.component_dict[component].get("sigma_bc", None)
-        include_star_mt = kwargs.get("include_star_mt", True)
-        nbin_ang = kwargs.get("nbin_ang", 129)
+        return self._mt(*self._tau_stats(component), **kwargs)
 
-        interpolator_rho = correlator_bc["p"]
-        phi = np.linspace(0.0, np.pi, nbin_ang)
-        bi = self.bins[:, None, None]
-        bj = self.bins[None, :, None]
-        y = np.sqrt(
-            np.maximum(bi**2 + bj**2 - 2.0 * bi * bj * np.cos(phi[None, None, :]), 0.0)
+    def compute_cv_rho_plus(self, component, **kwargs):
+        """Compute the ``xi_+ * rho_+`` cosmic-variance block of the tau pair ``component``."""
+        rho = self._corr[_key(component[0], component[1])]
+        return self._compute_cv_plus(self.xi_plus_itp, rho.p, **kwargs)
+
+    def compute_cv_tau_plus(self, component, **kwargs):
+        """Compute the ``tau_+ * tau_+`` cosmic-variance block of the tau pair ``component``."""
+        return self._compute_cv_plus(
+            self._corr[("g", component[0])].p, self._corr[("g", component[1])].p, **kwargs
         )
 
-        mt = (
-            integrate.simpson(interpolator_rho(y), x=phi, axis=-1)
-            * self.sigma_e
-            / (np.pi * self.A * self.n_e)
-        )
-        if include_star_mt and sigma_bc is not None and sigma_bc != 0.0:
-            mt = mt + (
-                integrate.simpson(self.xi_plus_itp(y), x=phi, axis=-1)
-                * sigma_bc
-                / (np.pi * self.A * self.n_star)
-            )
-        return mt
+    def compute_cv_minus(self, component, **kwargs):
+        """
+        Compute the ``xi_- * rho_- + tau_- * tau_-`` cosmic-variance block of the
+        tau pair ``component``.
+        """
+        rho = self._corr[_key(component[0], component[1])]
+        return self._compute_cv_minus(
+            self._corr[("g", component[0])].m, self._corr[("g", component[1])].m, **kwargs
+        ) + self._compute_cv_minus(self.xi_minus_itp, rho.m, **kwargs)
 
+    # ------------------------------------------------------------------
+    # Quadratures
+    # ------------------------------------------------------------------
     def _radial_grid(self, kwargs):
         nbin_rad = kwargs.get("nbin_rad", 300)
         return np.geomspace(1e-2, 1000.0, nbin_rad)
@@ -673,32 +993,9 @@ class CovTauTh:
         )
         return integrate.simpson(integrand, x=phi_radius, axis=-1) / (np.pi * self.A)
 
-    def compute_cv_rho_plus(self, component, **kwargs):
-        """
-        Compute the ``xi_+ * rho_+`` cosmic-variance block for ``component``.
-        """
-        assert component in self.component_dict.keys(), (
-            "The component must be in the following list: %s"
-            % self.component_dict.keys()
-        )
-        rho = self.component_dict[component]["bc"]
-        return self._compute_cv_plus(self.xi_plus_itp, rho["p"], **kwargs)
-
-    def compute_cv_tau_plus(self, component, **kwargs):
-        """
-        Compute the ``tau_+ * tau_+`` cosmic-variance block for ``component``.
-        """
-        assert component in self.component_dict.keys(), (
-            "The component must be in the following list: %s"
-            % self.component_dict.keys()
-        )
-        tau_b = self.component_dict[component]["eb"]
-        tau_c = self.component_dict[component]["ec"]
-        return self._compute_cv_plus(tau_b["p"], tau_c["p"], **kwargs)
-
     def _compute_cv_minus(self, f1_itp, f2_itp, **kwargs):
         """
-        Compute the ``xi_-`` cosmic-variance integral of two correlation functions.
+        The xi_- cosmic-variance integral of two correlation functions.
 
         Uses rotational invariance of the outer ``varphi`` integral (exact factor
         ``2*pi`` at ``varphi = 0``).
@@ -734,17 +1031,81 @@ class CovTauTh:
             ang * phi_radius[None, None, :], x=phi_radius, axis=-1
         ) / (4.0 * np.pi * self.A)
 
-    def compute_cv_minus(self, component, **kwargs):
-        """
-        Compute the ``xi_- * rho_- + tau_- * tau_-`` cosmic-variance block for ``component``.
-        """
-        assert component in self.component_dict.keys(), (
-            "The component must be in the following list: %s"
-            % self.component_dict.keys()
-        )
-        tau_b = self.component_dict[component]["eb"]
-        tau_c = self.component_dict[component]["ec"]
-        rho = self.component_dict[component]["bc"]
-        return self._compute_cv_minus(tau_b["m"], tau_c["m"], **kwargs) + (
-            self._compute_cv_minus(self.xi_minus_itp, rho["m"], **kwargs)
-        )
+
+def residual_cov(theta, v0, w):
+    """``V(theta) = v0 + sum_bb' theta_b theta_b' w[b, b']`` (``CovTauTh.residual_cov_terms``)."""
+    theta = np.asarray(theta, dtype=float)
+    return v0 + np.einsum("i,j,ijab->ab", theta, theta, w)
+
+
+def fit_leakage(design, tau, v0, w=None):
+    """
+    Least-squares fit of ``tau = design @ theta`` with the residual covariance ``V(theta)``.
+
+    Minimises ``chi2(theta) = r^T V(theta)^-1 r`` with ``r = tau - design @ theta``
+    and ``V(theta) = v0 + sum_bb' theta_b theta_b' w[b, b']`` re-evaluated at every
+    step, so the noise of the rho templates is weighted and propagated like the
+    noise of tau. With ``w=None`` this is generalised least squares with the fixed
+    covariance ``v0``.
+
+    Parameters
+    ----------
+    design : numpy.ndarray, shape ``(ndata, nparam)``
+        The rho templates (``PSFErrorFit.build_rho_matrix``).
+    tau : numpy.ndarray, shape ``(ndata,)``
+        The tau data vector (``PSFErrorFit.build_tau_vec``).
+    v0, w : numpy.ndarray
+        Output of ``CovTauTh.residual_cov_terms``. ``w`` covers the first
+        ``w.shape[0]`` columns of ``design``; further columns (templates without
+        noise, such as constants) add nothing to ``V``.
+
+    Returns
+    -------
+    dict
+        ``theta``, its covariance ``cov`` and ``sigma``, ``chi2`` and ``dof`` at the
+        minimum, the residual covariance ``residual_cov`` there, and the fixed-``v0``
+        generalised-least-squares solution ``theta_gls`` the minimisation starts from.
+    """
+    design = np.asarray(design, dtype=float)
+    tau = np.asarray(tau, dtype=float)
+    nparam = design.shape[1]
+    w_full = np.zeros((nparam, nparam) + v0.shape)
+    if w is not None:
+        w_full[: w.shape[0], : w.shape[1]] = w
+    w = w_full
+
+    v0_inv_x = np.linalg.solve(v0, design)
+    fisher = design.T @ v0_inv_x
+    theta_gls = np.linalg.solve(fisher, v0_inv_x.T @ tau)
+    scale = np.sqrt(np.diag(np.linalg.inv(fisher)))
+
+    def objective(u):
+        theta = u * scale
+        r = tau - design @ theta
+        v_inv_r = np.linalg.solve(residual_cov(theta, v0, w), r)
+        dv = 2.0 * np.einsum("j,ijab->iab", theta, w)
+        grad = -2.0 * design.T @ v_inv_r - np.einsum("a,iab,b->i", v_inv_r, dv, v_inv_r)
+        return float(r @ v_inv_r), grad * scale
+
+    best = optimize.minimize(
+        objective, theta_gls / scale, jac=True, method="BFGS", options={"gtol": 1e-9}
+    )
+    step = 1e-4
+    hessian = np.column_stack(
+        [
+            (objective(best.x + step * e)[1] - objective(best.x - step * e)[1]) / (2 * step)
+            for e in np.eye(nparam)
+        ]
+    )
+    hessian = 0.5 * (hessian + hessian.T)
+    theta = best.x * scale
+    cov = 2.0 * np.linalg.inv(hessian) * scale[:, None] * scale[None, :]
+    return {
+        "theta": theta,
+        "cov": cov,
+        "sigma": np.sqrt(np.diag(cov)),
+        "chi2": float(best.fun),
+        "dof": tau.size - nparam,
+        "residual_cov": residual_cov(theta, v0, w),
+        "theta_gls": theta_gls,
+    }
