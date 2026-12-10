@@ -52,6 +52,10 @@ R_MIN, R_MAX = 8e-2, 1e3
 class CovTauTh:
     """Semi-analytical Gaussian covariance of the rho and tau statistics.
 
+    It describes tau of galaxies whose mean ellipticity is left in. Subtracting the mean
+    takes a constant out of tau that fluctuates with the shear and the shape noise; a fit
+    of mean-subtracted galaxies needs a free constant per component.
+
     Parameters
     ----------
     path_gal, path_psf : str, os.PathLike or table
@@ -59,8 +63,8 @@ class CovTauTh:
     hdu_psf : int
         HDU of the PSF catalogue; unused when ``path_psf`` is a table.
     treecorr_config : dict
-        TreeCorr binning (``nbins``, ``min_sep``, ``max_sep``, ``sep_units``),
-        coordinate units and ``num_threads``.
+        TreeCorr binning (``nbins``, ``min_sep``, ``max_sep``, with ``sep_units``
+        "arcmin"), coordinate units and ``num_threads``.
     params : dict, optional
         Column-name mapping (default ``PARAMS``).
     use_eta : bool
@@ -98,8 +102,6 @@ class CovTauTh:
         "star_size": "HSM_T_STAR",
         "R11": None,
         "R22": None,
-        "ra_units": "deg",
-        "dec_units": "deg",
     }
 
     def __init__(
@@ -156,27 +158,30 @@ class CovTauTh:
         self._sigma = {("g", "g"): self._zero_lag(gal, gal)}
         self._floor = {("g", "g"): 0.0}
         xyz = np.column_stack([star.x, star.y, star.z])
-        self._repeats = cKDTree(xyz).query_pairs(
+        repeats = cKDTree(xyz).query_pairs(
             np.deg2rad(R_MIN / 60), output_type="ndarray"
         )
         for a, b in self.rho_stats_order:
             pair = (self.cats[a],) if a == b else (self.cats[a], self.cats[b])
             xi = self._measure(*pair)
-            sigma = self._zero_lag(pair[0], pair[-1], self._repeats)
+            sigma = self._zero_lag(pair[0], pair[-1], repeats)
             for key in ((a, b), (b, a)):
                 self._xi[key], self._sigma[key] = xi, sigma
                 self._floor[key] = float(self._mean[a] @ self._mean[b])
 
-        self._set_densities(gal, star)
+        # Entries at the position of an entry, itself included, averaged over the entries.
+        multiplicity = 1 + 2 * len(repeats) / star.ntot
+        self._set_densities(gal, star, multiplicity)
 
-        # Shot noise for unit variance per component of the fields.
+        # Shot noise for unit variance per component of the fields, from the pair weights of
+        # the estimators' own correlations.
         gs = treecorr.GGCorrelation(**self._binning, **self._threads)
         gs.process(gal, star)
         ss = treecorr.GGCorrelation(**self._binning, **self._threads)
         ss.process(star)
         self._shot = {
-            "gal": 2.0 * np.sum(gal.w**2) / np.sum(gal.w) / gs.weight,
-            "star": 1.0 / ss.weight,
+            "gal": 2.0 * np.sum(gal.w**2) / np.sum(gal.w) / gs.weight * multiplicity,
+            "star": multiplicity**2 / ss.weight,
         }
 
     # ------------------------------------------------------------------
@@ -193,11 +198,9 @@ class CovTauTh:
         def calibrated(e, response):
             shape = cat_gal[col[e]] - np.average(cat_gal[col[e]], weights=w)
             response = col.get(response)
-            return (
-                shape / np.average(cat_gal[response])
-                if isinstance(response, str)
-                else shape
-            )
+            if isinstance(response, str):
+                response = np.average(cat_gal[response], weights=w)
+            return shape if response is None else shape / response
 
         cats = {
             "g": treecorr.Catalog(
@@ -236,13 +239,14 @@ class CovTauTh:
         A point enters the covariance of a weighted mean with its squared weight.
         ``repeats``, shape ``(npair, 2)``, are points at the same position (one star seen in
         several exposures): everything correlated with one is correlated with the other, so
-        their product adds to the variance of the point.
+        the average runs over their products too.
         """
-        total = np.sum(a.w**2 * (a.g1 * b.g1 + a.g2 * b.g2))
+        total, norm = np.sum(a.w**2 * (a.g1 * b.g1 + a.g2 * b.g2)), np.sum(a.w**2)
         if repeats is not None:
             for i, j in (repeats.T, repeats.T[::-1]):
                 total += np.sum(a.g1[i] * b.g1[j] + a.g2[i] * b.g2[j])
-        return float(0.5 * total / np.sum(a.w**2))
+            norm += 2 * len(repeats)
+        return float(0.5 * total / norm)
 
     def _measure(self, *cats):
         """``((r, xi_plus), (r, xi_minus))`` over the range the covariance integrals need."""
@@ -253,7 +257,7 @@ class CovTauTh:
         gg.process(*cats)
         return (gg.meanr, gg.xip), (gg.meanr, gg.xim)
 
-    def _set_densities(self, gal, star):
+    def _set_densities(self, gal, star, multiplicity):
         """Densities of galaxy-star and star-star pairs on the sky, and their moments.
 
         An estimator averages a field product over the sky with the weight
@@ -265,10 +269,11 @@ class CovTauTh:
 
         ``_shared[where, k, l]``: the same integral for pairs that have a point in
         common, a galaxy or a star, which carries its own noise. It is one over the
-        number of galaxies (or stars) for uniform densities.
+        number of galaxies (or distinct stars) for uniform densities.
 
         ``_clustering``: ``(r, 1 + w)``, the excess of star pairs at separations below a
-        pixel [arcmin].
+        pixel [arcmin], relative to that of galaxy-star pairs, which holes in the survey
+        smaller than a pixel raise as much.
         """
         npix = hp.nside2npix(self.nside)
         pix = {
@@ -296,12 +301,7 @@ class CovTauTh:
         }
         pixel = hp.nside2resol(self.nside, arcmin=True)
         self._overlap, self._shared = {}, {}
-        for k1, k2 in (
-            ("gal", "gal"),
-            ("star", "star"),
-            ("gal", "star"),
-            ("star", "gal"),
-        ):
+        for k1, k2 in (("gal", "gal"), ("star", "star"), ("gal", "star")):
             nn = treecorr.NNCorrelation(
                 nbins=16,
                 min_sep=4 * pixel,
@@ -319,19 +319,28 @@ class CovTauTh:
                 np.append(zero_lag, nn.weight / solid_angle),
             )
             norm = np.sum(first[k1] * n_star) * np.sum(first[k2] * n_star)
-            self._shared["star", k1, k2] = np.sum(n_star * first[k1] * first[k2]) / norm
+            self._shared["star", k1, k2] = (
+                multiplicity * np.sum(n_star * first[k1] * first[k2]) / norm
+            )
         self._shared["gal", "gal", "gal"] = np.sum(count("g", gal.w**2) * n_star**2) / (
             np.sum(first["gal"] * n_star) ** 2
         )
 
-        # Pairs of stars over those of the density map, whose pixels hide how stars cluster.
-        ss = treecorr.NNCorrelation(
-            nbins=16, min_sep=R_MIN, max_sep=pixel, sep_units="arcmin", **self._threads
-        )
-        ss.process(star)
-        annuli = np.pi * np.diff(np.append(ss.left_edges, ss.right_edges[-1]) ** 2)
-        smooth = 0.5 * np.sum(n_star**2) / pixel**2 * annuli
-        self._clustering = (ss.rnom, ss.weight / smooth)
+        # Pairs over those of the density maps, whose pixels hide how stars cluster.
+        excess = {}
+        for k, cat in (("star", star), ("gal", gal)):
+            nn = treecorr.NNCorrelation(
+                nbins=16,
+                min_sep=R_MIN,
+                max_sep=pixel,
+                sep_units="arcmin",
+                **self._threads,
+            )
+            nn.process(cat, star)
+            excess[k] = nn.weight / np.sum(first[k] * n_star)
+        ratio = np.ones_like(nn.rnom)
+        np.divide(excess["star"], excess["gal"], out=ratio, where=excess["gal"] > 0)
+        self._clustering = (nn.rnom, ratio)
 
     # ------------------------------------------------------------------
     # Covariance of the elementary estimators
@@ -363,9 +372,9 @@ class CovTauTh:
         With ``d = r - b``, ``b`` uniform over the annulus: ``cv[pair]`` holds the averages
         of ``xi_plus(|d|)`` and ``xi_minus(|d|) cos(4 arg d)`` at the radii ``r``, shape
         ``(2, nbins, nr)``, and ``mixed[pair]`` that of ``xi_plus`` with ``r`` averaged over
-        the annulus of another bin, shape ``(nbins, nbins)``. ``mixed`` is for two points
-        around a common one, and weights two stars by their clustering, whose own average
-        comes last.
+        the annulus of another bin, shape ``(2, nbins, nbins)``, for two points around a
+        common one: as it is, and for two stars, weighted by their clustering. The same two
+        averages of a constant come last.
         """
         # Nodes in b^2, for an average over area, and in the angle, clustered towards 0,
         # where |d| is smallest.
@@ -388,9 +397,10 @@ class CovTauTh:
                     (minus(np.abs(radii)) * np.cos(4 * np.angle(radii))) @ weights,
                 ]
             )
-            far = plus(np.abs(bins)) * (excess if pair != ("g", "g") else 1.0)
-            mixed[pair] = over_bins(far)
-        return cv, mixed, over_bins(excess)
+            far = plus(np.abs(bins))
+            mixed[pair] = np.array([over_bins(far), over_bins(far * excess)])
+        constant = np.ones_like(excess)
+        return cv, mixed, np.array([over_bins(constant), over_bins(excess)])
 
     _radii = np.geomspace(1e-2, R_MAX, 300)
 
@@ -404,20 +414,16 @@ class CovTauTh:
         variance there if both points are shared (shot noise).
         """
         (k1, a, b), (k2, c, d) = est1, est2
-        cv, mixed, clustering = self._angular
+        cv, mixed, constant = self._angular
         block = np.zeros((len(self.bins),) * 2)
         measure = np.pi * self._radii * np.interp(self._radii, *self._overlap[k1, k2])
-        # Each pairing: the two field pairs, and the kind of point each can share. The
+        # Each pairing: two field pairs, each with the points its fields are read at. The
         # second field of an estimator is always read at a star.
-        for pair1, at1, pair2, at2 in (
-            ((a, c), k1 if k1 == k2 else None, (b, d), "star"),
-            (
-                (a, d),
-                "star" if k1 == "star" else None,
-                (b, c),
-                "star" if k2 == "star" else None,
-            ),
+        for side1, side2 in (
+            (((a, c), (k1, k2)), ((b, d), ("star", "star"))),
+            (((a, d), (k1, "star")), ((b, c), ("star", k2))),
         ):
+            pair1, pair2 = side1[0], side2[0]
             if pair1 not in self._xi or pair2 not in self._xi:
                 continue  # galaxy shapes are uncorrelated with the star fields
             # The means do not fluctuate; they multiply the fluctuations of the other pair.
@@ -428,18 +434,27 @@ class CovTauTh:
             )
             product = 0.5 * (product + product.swapaxes(0, 1))
             block += integrate.trapezoid(product * measure, self._radii, axis=-1)
-            if at1 == "gal" and pair1 != ("g", "g"):
-                at1 = None  # the variance of the leakage at the galaxies is part of sigma_e
-            for at, noisy, far in ((at1, pair1, pair2), (at2, pair2, pair1)):
-                if at:
-                    block += self._shared[at, k1, k2] * (
-                        self._sigma[noisy] * (mixed[far] + self._floor[far] * clustering)
-                        + 0.5 * self._floor[noisy] * mixed[far]
+            shared = [
+                # The variance of the leakage at the galaxies is part of that of their shapes.
+                points[0] == points[1] and (points[0] == "star" or pair == ("g", "g"))
+                for pair, points in (side1, side2)
+            ]
+            for (noisy, at), (far, points), share in zip(
+                (side1, side2), (side2, side1), shared
+            ):
+                if share:
+                    two_stars = int(points == ("star", "star"))
+                    block += self._shared[at[0], k1, k2] * (
+                        self._sigma[noisy]
+                        * (mixed[far] + self._floor[far] * constant)[two_stars]
+                        + 0.5 * self._floor[noisy] * mixed[far][two_stars]
                     )
-            if at1 and at2:
-                block += np.diag(
-                    self._shot[k1] * self._sigma[pair1] * self._sigma[pair2]
+            if all(shared):
+                (s1, f1), (s2, f2) = (
+                    (self._sigma[pair], 0.5 * self._floor[pair])
+                    for pair in (pair1, pair2)
                 )
+                block += np.diag(self._shot[k1] * (s1 * s2 + s1 * f2 + f1 * s2))
         return block
 
     # ------------------------------------------------------------------
@@ -456,10 +471,10 @@ class CovTauTh:
         rows = np.asarray(rows)
         cols = rows if cols is None else np.asarray(cols)
         cov = np.einsum(
-            "ae,ef...,bf->a...b", rows, self.elementary_cov, cols, optimize=True
+            "ae,efij,bf->aibj", rows, self.elementary_cov, cols, optimize=True
         )
         n = len(self.bins)
-        return np.moveaxis(cov, -1, 2).reshape(len(rows) * n, len(cols) * n)
+        return cov.reshape(len(rows) * n, len(cols) * n)
 
     def _tau_rows(self, theta):
         return [
@@ -542,7 +557,8 @@ def fit_leakage(design, tau, v0, w=None):
     and ``V(theta) = v0 + sum_bb' theta_b theta_b' w[b, b']`` re-evaluated at every
     step, so the noise of the rho templates is weighted and propagated like the
     noise of tau. With ``w=None`` (or zero) it is generalised least squares with the
-    fixed covariance ``v0``, solved in closed form.
+    fixed covariance ``v0``, solved in closed form. The errors come from the curvature of
+    chi2 and assume templates measured much better than their noise.
 
     Parameters
     ----------

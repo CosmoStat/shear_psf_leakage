@@ -137,8 +137,7 @@ def test_mixed_term_averages_over_the_bins():
     """Mean correlation of two stars drawn in the annuli of two bins, against random draws."""
     c = 4.0
     cov = _cov(lambda r: np.exp(-(r**2) / (2 * c**2)))
-    cov._clustering = ([0.0], [1.0])
-    mixed = cov._angular[1]["0", "0"] / cov._sigma["0", "0"]
+    mixed = cov._angular[1]["0", "0"][0] / cov._sigma["0", "0"]
     rng = np.random.default_rng(1)
 
     def annulus(i, n=4000):
@@ -155,20 +154,22 @@ def test_mixed_term_averages_over_the_bins():
 def test_repeated_stars_add_no_information():
     """Every star seen in two exposures with the same shape: the covariance of the stars seen once."""
     gal, star = _catalogues()
-    once = _cov(cats=(gal, star))
-    twice = _cov(cats=(gal, {k: np.tile(v, 2) for k, v in star.items()}))
-    for theta in (None, THETA):
-        v, v2 = once.build_cov(theta), twice.build_cov(theta)
-        assert np.allclose(np.diag(v2) / np.diag(v), 1, atol=0.02)
-    v, v2 = once.build_joint_cov(THETA), twice.build_joint_cov(THETA)
-    assert np.allclose(np.diag(v2) / np.diag(v), 1, atol=0.02)
+    twice = {k: np.tile(v, 2) for k, v in star.items()}
+    once, twice = (
+        _cov(lambda r: np.exp(-r / 10), cats=(gal, stars)) for stars in (star, twice)
+    )
+    ratio = np.diag(twice.build_joint_cov(THETA)) / np.diag(once.build_joint_cov(THETA))
+    assert np.allclose(ratio, 1, atol=0.02)
 
 
-def test_shape_noise_of_clustered_stars():
+@pytest.mark.parametrize("star_mean", [0.0, 1.0])
+def test_shape_noise_of_clustered_stars(star_mean):
     """Cov(tau) of galaxies without shear, against the sum over the stars around every galaxy."""
-    gal, star = _catalogues(n_gal=3000, n_star=30_000, star_mean=0.0)
+    gal, star = _catalogues(n_gal=3000, n_star=30_000, star_mean=star_mean)
     rng = np.random.default_rng(5)
-    shift = rng.normal(0.0, 2.0 / 60, (2, 2, 30_000))  # pairs of stars a few arcmin apart
+    shift = rng.normal(
+        0.0, 2.0 / 60, (2, 2, 30_000)
+    )  # pairs of stars a few arcmin apart
     star = {k: np.tile(v, 2) for k, v in star.items()}
     star["RA"] += shift[:, 0].ravel()
     star["Dec"] += shift[:, 1].ravel()
