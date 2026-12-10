@@ -143,7 +143,8 @@ class CovTauTh:
             k: treecorr_config[k] for k in ("nbins", "min_sep", "max_sep", "sep_units")
         }
         self._threads = {"num_threads": treecorr_config.get("num_threads")}
-        self.bins = treecorr.GGCorrelation(**self._binning).rnom
+        gg = treecorr.GGCorrelation(**self._binning)
+        self.bins, self._edges = gg.rnom, np.append(gg.left_edges, gg.right_edges[-1])
 
         # Correlation functions and zero-lag covariance per component of the mean-subtracted
         # fields, and the product of the means, for every pair of fields that correlate.
@@ -201,7 +202,7 @@ class CovTauTh:
                 **units,
             )
         }
-        read = lambda name: np.asarray(cat_psf[col[name]], dtype=float)  # noqa: E731
+        read = lambda name: np.asarray(cat_psf[col[name]], dtype=float)
         model = np.array([read("e1_PSF_col"), read("e2_PSF_col")])
         star = np.array([read("e1_star_col"), read("e2_star_col")])
         values = {"0": model, "2": star - model}
@@ -331,26 +332,35 @@ class CovTauTh:
 
     @cached_property
     def _angular(self):
-        """Angular averages of the correlation functions, for the quadratures.
+        """Averages of the correlation functions over the annulus of every bin.
 
-        With ``d = r - b exp(i phi)``, ``phi`` uniform: ``cv[pair]`` holds the averages of
-        ``xi_plus(|d|)`` and ``xi_minus(|d|) cos(4 arg d)`` at the bins ``b`` and radii
-        ``r``, shape ``(2, nbins, nr)``, and ``mixed[pair]`` that of ``xi_plus`` between
-        two bins, shape ``(nbins, nbins)``.
+        With ``d = r - b``, ``b`` uniform over the annulus: ``cv[pair]`` holds the averages
+        of ``xi_plus(|d|)`` and ``xi_minus(|d|) cos(4 arg d)`` at the radii ``r``, shape
+        ``(2, nbins, nr)``, and ``mixed[pair]`` that of ``xi_plus`` with ``r`` averaged over
+        the annulus of another bin, shape ``(nbins, nbins)``.
         """
-        phase = np.exp(2j * np.pi * (np.arange(128) + 0.5) / 128)
-        separation = lambda r: r[:, None] - self.bins[:, None, None] * phase  # noqa: E731
-        radii, bins = separation(self._radii), separation(self.bins)
+        # Nodes in b^2, for an average over area, and in the angle, clustered towards 0,
+        # where |d| is smallest.
+        x, wr = np.polynomial.legendre.leggauss(8)
+        inner, outer = self._edges[:-1, None] ** 2, self._edges[1:, None] ** 2
+        b = np.sqrt(inner + (outer - inner) * 0.5 * (1 + x))
+        u = (np.arange(32) + 0.5) / 32
+        points = (b[:, :, None] * np.exp(1j * np.pi * u**3)).reshape(len(b), -1)
+        weights = np.outer(0.5 * wr, 3 * u**2 / 32).ravel()
+
+        radii, bins = (r[:, None] - points[:, None] for r in (self._radii, b.ravel()))
         cv, mixed = {}, {}
         for pair, (plus, minus) in self._xi.items():
             plus, minus = _interpolator(plus), _interpolator(minus)
             cv[pair] = np.array(
                 [
-                    plus(np.abs(radii)).mean(-1),
-                    (minus(np.abs(radii)) * np.cos(4 * np.angle(radii))).mean(-1),
+                    plus(np.abs(radii)) @ weights,
+                    (minus(np.abs(radii)) * np.cos(4 * np.angle(radii))) @ weights,
                 ]
             )
-            mixed[pair] = plus(np.abs(bins)).mean(-1)
+            mixed[pair] = (plus(np.abs(bins)) @ weights).reshape(-1, *b.shape) @ (
+                0.5 * wr
+            )
         return cv, mixed
 
     _radii = np.geomspace(1e-2, R_MAX, 300)

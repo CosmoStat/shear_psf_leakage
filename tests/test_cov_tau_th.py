@@ -133,6 +133,24 @@ def test_cosmic_variance_of_a_gaussian_correlation_function():
     assert cosmic == pytest.approx(np.pi * c**2 * sigma**2 / AREA, rel=0.01)
 
 
+def test_mixed_term_averages_over_the_bins():
+    """Mean correlation of two stars drawn in the annuli of two bins, against random draws."""
+    c = 4.0
+    cov = _cov(lambda r: np.exp(-(r**2) / (2 * c**2)))
+    mixed = cov._angular[1]["0", "0"] / cov._sigma["0", "0"]
+    rng = np.random.default_rng(1)
+
+    def annulus(i, n=4000):
+        r2 = rng.uniform(cov._edges[i] ** 2, cov._edges[i + 1] ** 2, n)
+        return np.sqrt(r2) * np.exp(2j * np.pi * rng.uniform(size=n))
+
+    for i, j, tolerance in ((4, 4, 0.03), (3, 3, 0.03), (4, 3, 0.1)):
+        d = np.abs(annulus(i)[:, None] - annulus(j))
+        assert mixed[i, j] == pytest.approx(
+            np.mean(np.exp(-(d**2) / (2 * c**2))), rel=tolerance
+        )
+
+
 def test_pair_densities():
     """Windows of a field whose star density differs by a factor 3 between its halves."""
     cov = _cov(np.zeros_like, cats=_catalogues(400_000, 300_000, contrast=0.5))
