@@ -249,12 +249,6 @@ def test_contractions():
     assert np.linalg.eigvalsh(v / scale).min() > 0
 
 
-def test_templates_at_the_galaxies_add_no_covariance():
-    _, w = _cov().residual_cov_terms(galaxy_templates=("0",))
-    assert np.all(w[0] == 0) and np.all(w[:, 0] == 0)
-    assert np.any(w[1, 1] != 0)
-
-
 def test_constant_star_fields_do_not_fluctuate():
     """A mean adds to the covariance only through the fluctuations of the field it multiplies."""
     cov = _cov(np.zeros_like)

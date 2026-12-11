@@ -497,7 +497,7 @@ class CovTauTh:
         rho = [self._unit("star", a, b) for a, b in self.rho_stats_order]
         return self._contract(rho + self._tau_rows(theta))
 
-    def residual_cov_terms(self, galaxy_templates=()):
+    def residual_cov_terms(self):
         """
         Terms of the covariance of the leakage-fit residual ``tau - rho @ theta``.
 
@@ -508,13 +508,6 @@ class CovTauTh:
         pairs, and its template, averaged over star-star pairs: the sampling noise of
         the stars, and the cosmic variance left by the different densities of the pairs.
 
-        Parameters
-        ----------
-        galaxy_templates : sequence of str, optional
-            Star fields whose template is measured at the galaxy positions, such as the
-            PSF ellipticity ``"0"`` interpolated to the galaxies. It equals the leakage in
-            tau and adds nothing to ``W``.
-
         Returns
         -------
         v0 : numpy.ndarray, shape ``(nfield * nbins, nfield * nbins)``
@@ -522,8 +515,7 @@ class CovTauTh:
         """
         excess = [
             [
-                (b not in galaxy_templates)
-                * (self._unit("gal", b, c) - self._unit("star", b, c))
+                self._unit("gal", b, c) - self._unit("star", b, c)
                 for c in self.fields
             ]
             for b in self.fields
@@ -564,8 +556,7 @@ def fit_leakage(design, tau, v0, w=None):
     ----------
     design : numpy.ndarray, shape ``(ndata, nparam)``
         The templates, one column per parameter: the rho templates of the noisy
-        fields first, then any noise-free columns (a galaxy-position template,
-        constants).
+        fields first, then any noise-free columns such as constants.
     tau : numpy.ndarray, shape ``(ndata,)``
         The tau data vector.
     v0, w : numpy.ndarray
