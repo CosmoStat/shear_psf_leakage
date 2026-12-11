@@ -420,6 +420,7 @@ class Catalogs:
         patch_centers=None,
         mask=None,
         patch_seed=None,
+        weights=None,
     ):
         """
         build_catalogue
@@ -450,6 +451,11 @@ class Catalogs:
             ``patch_centers`` is None; identical input and seed give identical
             patches. (Default: ``self._params["patch_seed"]``, else
             ``DEFAULT_PATCH_SEED``)
+
+        weights : array-like, optional
+            Per-object weights overriding those from ``get_cat_fields`` (e.g.
+            ``star_sky_weights`` for sky-matched rho statistics). May match either
+            the full ``cat`` length or the selected ``mask`` length.
         """
 
         if npatch is None:
@@ -457,17 +463,32 @@ class Catalogs:
         if patch_seed is None:
             patch_seed = self._params.get("patch_seed", DEFAULT_PATCH_SEED)
 
-        ra, dec, g1, g2, weights = self.get_cat_fields(cat, cat_type, mask=mask)
+        ra, dec, g1, g2, default_weights = self.get_cat_fields(cat, cat_type, mask=mask)
 
         if mask is None:
             mask = np.ones_like(ra, dtype=bool)
+        n_sel = int(np.sum(mask))
+
+        if weights is not None:
+            w_arr = np.asarray(weights, dtype=float)
+            if len(w_arr) == len(ra):
+                w_sel = w_arr[mask]
+            elif len(w_arr) == n_sel:
+                w_sel = w_arr
+            else:
+                raise ValueError(
+                    f"weights length ({len(w_arr)}) must match catalogue ({len(ra)}) "
+                    f"or masked selection ({n_sel})."
+                )
+        else:
+            w_sel = default_weights[mask] if default_weights is not None else None
 
         cat_kwargs = {
             "ra": ra[mask],
             "dec": dec[mask],
             "g1": g1[mask],
             "g2": g2[mask],
-            "w": weights[mask] if weights is not None else None,
+            "w": w_sel,
             "ra_units": self._params["ra_units"],
             "dec_units": self._params["dec_units"],
         }
@@ -588,7 +609,15 @@ class RhoStat:
 
         self.verbose = verbose
 
-    def build_cat_to_compute_rho(self, path_cat_star, catalog_id="", mask=None, hdu=1):
+    def build_cat_to_compute_rho(
+        self,
+        path_cat_star,
+        catalog_id="",
+        mask=None,
+        hdu=1,
+        star_weights=None,
+        patch_centers=None,
+    ):
         """
         build_cat_to_compute_rho
 
@@ -606,6 +635,13 @@ class RhoStat:
 
         hdu : int, optional
             HDU number of input FITS file, default is 1
+
+        star_weights : array-like, optional
+            Per-star weights (e.g. from ``star_sky_weights``) applied to the star
+            catalogues built under ``catalog_id``.
+
+        patch_centers : np.ndarray, optional
+            Shared jackknife patch centres.
         """
 
         psf_cat = self.catalogs.read_shear_cat(
@@ -619,7 +655,9 @@ class RhoStat:
             cat=psf_cat,
             cat_type="psf",
             key="psf_" + catalog_id,
+            patch_centers=patch_centers,
             mask=mask,
+            weights=star_weights,
         )
         patch_centers = self.catalogs.catalogs_dict["psf_" + catalog_id].patch_centers
         self.catalogs.build_catalog(
@@ -628,6 +666,7 @@ class RhoStat:
             key="psf_error_" + catalog_id,
             patch_centers=patch_centers,
             mask=mask,
+            weights=star_weights,
         )
         if self.use_eta:
             self.catalogs.build_catalog(
@@ -636,6 +675,7 @@ class RhoStat:
                 key="psf_size_error_" + catalog_id,
                 patch_centers=patch_centers,
                 mask=mask,
+                weights=star_weights,
             )
 
         if self.use_fourth_moment:
@@ -645,6 +685,7 @@ class RhoStat:
                 key="psf_fourth_moment_" + catalog_id,
                 patch_centers=patch_centers,
                 mask=mask,
+                weights=star_weights,
             )
             self.catalogs.build_catalog(
                 cat=psf_cat,
@@ -652,6 +693,7 @@ class RhoStat:
                 key="psf_fourth_moment_error_" + catalog_id,
                 patch_centers=patch_centers,
                 mask=mask,
+                weights=star_weights,
             )
 
         del psf_cat
@@ -670,6 +712,7 @@ class RhoStat:
         write_treecorr=False,
         write_patch_results=False,
         write_cov=False,
+        second_catalog_id=None,
     ):
         """
         compute_rho_stats
@@ -679,11 +722,18 @@ class RhoStat:
         Parameters:
         ----------
         catalog_id : str
-            The id of the catalog used to compute the rho statistics.
+            The id of the catalog used for the first leg of each rho correlation.
 
         filename : str
             The path where the rho stats will be saved.
+
+        second_catalog_id : str, optional
+            The id of the catalog used for the second leg of each rho correlation
+            (defaults to ``catalog_id``). Pass an unweighted star catalogue here
+            when ``catalog_id`` carries ``star_sky_weights`` to match tau's
+            ``n_gal * n_star`` sky weighting.
         """
+        id2 = catalog_id if second_catalog_id is None else second_catalog_id
         if self.verbose:
             print(
                 "Computation of the rho statistics of " + catalog_id + " in progress..."
@@ -695,17 +745,17 @@ class RhoStat:
         rho_0 = treecorr.GGCorrelation(self._treecorr_config)
         rho_0.process(
             self.catalogs.get_cat("psf_" + catalog_id),
-            self.catalogs.get_cat("psf_" + catalog_id),
+            self.catalogs.get_cat("psf_" + id2),
         )
         rho_1 = treecorr.GGCorrelation(self._treecorr_config)
         rho_1.process(
             self.catalogs.get_cat("psf_error_" + catalog_id),
-            self.catalogs.get_cat("psf_error_" + catalog_id),
+            self.catalogs.get_cat("psf_error_" + id2),
         )
         rho_2 = treecorr.GGCorrelation(self._treecorr_config)
         rho_2.process(
             self.catalogs.get_cat("psf_error_" + catalog_id),
-            self.catalogs.get_cat("psf_" + catalog_id),
+            self.catalogs.get_cat("psf_" + id2),
         )
         if write_treecorr:
             self.save_treecorr(
@@ -722,17 +772,17 @@ class RhoStat:
             rho_3 = treecorr.GGCorrelation(self._treecorr_config)
             rho_3.process(
                 self.catalogs.get_cat("psf_size_error_" + catalog_id),
-                self.catalogs.get_cat("psf_size_error_" + catalog_id),
+                self.catalogs.get_cat("psf_size_error_" + id2),
             )
             rho_4 = treecorr.GGCorrelation(self._treecorr_config)
             rho_4.process(
                 self.catalogs.get_cat("psf_error_" + catalog_id),
-                self.catalogs.get_cat("psf_size_error_" + catalog_id),
+                self.catalogs.get_cat("psf_size_error_" + id2),
             )
             rho_5 = treecorr.GGCorrelation(self._treecorr_config)
             rho_5.process(
                 self.catalogs.get_cat("psf_" + catalog_id),
-                self.catalogs.get_cat("psf_size_error_" + catalog_id),
+                self.catalogs.get_cat("psf_size_error_" + id2),
             )
             if write_treecorr:
                 self.save_treecorr(
@@ -758,37 +808,37 @@ class RhoStat:
             rho_6 = treecorr.GGCorrelation(self._treecorr_config)
             rho_6.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
-                self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
+                self.catalogs.get_cat("psf_fourth_moment_" + id2),
             )
             rho_7 = treecorr.GGCorrelation(self._treecorr_config)
             rho_7.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
-                self.catalogs.get_cat("psf_" + catalog_id),
+                self.catalogs.get_cat("psf_" + id2),
             )
             rho_8 = treecorr.GGCorrelation(self._treecorr_config)
             rho_8.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
-                self.catalogs.get_cat("psf_error_" + catalog_id),
+                self.catalogs.get_cat("psf_error_" + id2),
             )
             rho_9 = treecorr.GGCorrelation(self._treecorr_config)
             rho_9.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
-                self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
+                self.catalogs.get_cat("psf_fourth_moment_error_" + id2),
             )
             rho_10 = treecorr.GGCorrelation(self._treecorr_config)
             rho_10.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
-                self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
+                self.catalogs.get_cat("psf_fourth_moment_" + id2),
             )
             rho_11 = treecorr.GGCorrelation(self._treecorr_config)
             rho_11.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
-                self.catalogs.get_cat("psf_" + catalog_id),
+                self.catalogs.get_cat("psf_" + id2),
             )
             rho_12 = treecorr.GGCorrelation(self._treecorr_config)
             rho_12.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
-                self.catalogs.get_cat("psf_error_" + catalog_id),
+                self.catalogs.get_cat("psf_error_" + id2),
             )
 
             if write_treecorr:
@@ -839,12 +889,12 @@ class RhoStat:
             rho_13 = treecorr.GGCorrelation(self._treecorr_config)
             rho_13.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
-                self.catalogs.get_cat("psf_size_error_" + catalog_id),
+                self.catalogs.get_cat("psf_size_error_" + id2),
             )
             rho_14 = treecorr.GGCorrelation(self._treecorr_config)
             rho_14.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
-                self.catalogs.get_cat("psf_size_error_" + catalog_id),
+                self.catalogs.get_cat("psf_size_error_" + id2),
             )
             if write_treecorr:
                 self.save_treecorr(
