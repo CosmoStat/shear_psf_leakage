@@ -49,6 +49,58 @@ RHO_STATS = (("0", "0"), ("2", "2"), ("0", "2"), ("5", "5"), ("2", "5"), ("0", "
 R_MIN, R_MAX = 8e-2, 1e3
 
 
+def star_sky_weights(
+    ra_gal, dec_gal, w_gal, ra_star, dec_star, nside=128, units="deg"
+):
+    """Per-star weights ``n_gal / n_star`` on a HEALPix grid, matching galaxy sky density.
+
+    Weighting one star of every rho pair by these weights aligns rho's sky pair density
+    (``n_gal * n_star``) with tau's, removing the star-density bias on PSF-leakage
+    parameters and cancelling PSF cosmic variance from the fit residual. Weighting both
+    stars aligns ``M_cen`` with ``n_gal^2`` for cosmic-shear ``xi_sys``.
+
+    Parameters
+    ----------
+    ra_gal, dec_gal : array-like
+        Galaxy coordinates.
+    w_gal : array-like or None
+        Galaxy weights (uniform if ``None``).
+    ra_star, dec_star : array-like
+        Star coordinates.
+    nside : int
+        HEALPix resolution of the density ratio map.
+    units : {"deg", "rad"}
+        Coordinate units of ``ra_*`` and ``dec_*``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Non-negative per-star weights normalised to unit mean (zero in pixels with no
+        galaxies).
+    """
+    if units == "deg":
+        to_pix = lambda ra, dec: hp.ang2pix(nside, ra, dec, lonlat=True)
+    elif units == "rad":
+        to_pix = lambda ra, dec: hp.ang2pix(nside, 0.5 * np.pi - np.asarray(dec), ra)
+    else:
+        raise ValueError(f"units must be 'deg' or 'rad', got {units!r}")
+    npix = hp.nside2npix(nside)
+    pg = to_pix(ra_gal, dec_gal)
+    ps = to_pix(ra_star, dec_star)
+    n_gal = np.bincount(
+        pg,
+        weights=None if w_gal is None else np.asarray(w_gal, dtype=float),
+        minlength=npix,
+    ).astype(float)
+    n_star = np.bincount(ps, minlength=npix).astype(float)
+    ratio = np.zeros(npix, dtype=float)
+    ok = n_star > 0
+    ratio[ok] = n_gal[ok] / n_star[ok]
+    w_s = ratio[ps]
+    mean_w = float(np.mean(w_s))
+    return w_s / mean_w if mean_w > 0 else w_s
+
+
 class CovTauTh:
     """Semi-analytical Gaussian covariance of the rho and tau statistics.
 
@@ -84,6 +136,9 @@ class CovTauTh:
     nside : int
         HEALPix resolution of the star and galaxy density maps. Pixels must be small
         compared with the survey and hold many stars and galaxies.
+    match_rho_sky : bool
+        One star of every rho pair is weighted by ``n_gal / n_star`` at ``nside`` so that
+        rho samples the sky with the same ``n_gal * n_star`` pair density as tau.
     """
 
     PARAMS = {
@@ -120,6 +175,7 @@ class CovTauTh:
         use_data_xi_pm=False,
         center_stars=False,
         nside=128,
+        match_rho_sky=False,
     ):
         if (xi_plus is None or xi_minus is None) and not use_data_xi_pm:
             raise ValueError(
@@ -130,6 +186,7 @@ class CovTauTh:
         self.treecorr_config = treecorr_config
         self.center_stars = center_stars
         self.nside = nside
+        self.match_rho_sky = match_rho_sky
         self._params = self.PARAMS if params is None else params
         self.fields = STAR_FIELDS if use_eta else STAR_FIELDS[:2]
         self.rho_stats_order = RHO_STATS if use_eta else RHO_STATS[:3]
@@ -161,28 +218,84 @@ class CovTauTh:
         repeats = cKDTree(xyz).query_pairs(
             np.deg2rad(R_MIN / 60), output_type="ndarray"
         )
+        if match_rho_sky:
+            w_s = star_sky_weights(
+                gal.ra, gal.dec, gal.w, star.ra, star.dec, nside=nside, units="rad"
+            )
+            self.star_weights = w_s
+            cats_w = {
+                f: treecorr.Catalog(
+                    ra=self.cats[f].ra,
+                    dec=self.cats[f].dec,
+                    g1=self.cats[f].g1,
+                    g2=self.cats[f].g2,
+                    w=w_s,
+                    ra_units="rad",
+                    dec_units="rad",
+                )
+                for f in self.fields
+            }
+            star_w = cats_w["0"]
+            rep_w = (
+                float(np.sum(w_s[repeats[:, 0]]) + np.sum(w_s[repeats[:, 1]]))
+                if len(repeats)
+                else 0.0
+            )
+            multiplicity = 1.0 + rep_w / float(np.sum(w_s))
+        else:
+            w_s = None
+            self.star_weights = None
+            cats_w = None
+            star_w = None
+            # Entries at the position of an entry, itself included, averaged over the entries.
+            multiplicity = 1 + 2 * len(repeats) / star.ntot
+
         for a, b in self.rho_stats_order:
-            pair = (self.cats[a],) if a == b else (self.cats[a], self.cats[b])
+            if match_rho_sky:
+                pair = (cats_w[a], self.cats[b])
+            else:
+                pair = (self.cats[a],) if a == b else (self.cats[a], self.cats[b])
             xi = self._measure(*pair)
-            sigma = self._zero_lag(pair[0], pair[-1], repeats)
+            sigma = self._zero_lag(self.cats[a], self.cats[b], repeats, weights=w_s)
             for key in ((a, b), (b, a)):
                 self._xi[key], self._sigma[key] = xi, sigma
                 self._floor[key] = float(self._mean[a] @ self._mean[b])
 
-        # Entries at the position of an entry, itself included, averaged over the entries.
-        multiplicity = 1 + 2 * len(repeats) / star.ntot
-        self._set_densities(gal, star, multiplicity)
+        self._set_densities(gal, star, multiplicity, star_w=star_w, w_s=w_s)
 
         # Shot noise for unit variance per component of the fields, from the pair weights of
         # the estimators' own correlations.
         gs = treecorr.GGCorrelation(**self._binning, **self._threads)
         gs.process(gal, star)
-        ss = treecorr.GGCorrelation(**self._binning, **self._threads)
-        ss.process(star)
-        self._shot = {
-            "gal": 2.0 * np.sum(gal.w**2) / np.sum(gal.w) / gs.weight * multiplicity,
-            "star": multiplicity**2 / ss.weight,
-        }
+        gal_shot = 2.0 * np.sum(gal.w**2) / np.sum(gal.w) / gs.weight * multiplicity
+        if match_rho_sky:
+            star_w2 = treecorr.Catalog(
+                ra=star.ra,
+                dec=star.dec,
+                g1=star.g1,
+                g2=star.g2,
+                w=w_s**2,
+                ra_units="rad",
+                dec_units="rad",
+            )
+            ss = treecorr.GGCorrelation(**self._binning, **self._threads)
+            ss.process(star_w, star)
+            ss_w2 = treecorr.GGCorrelation(**self._binning, **self._threads)
+            ss_w2.process(star_w2, star)
+            ss_ww = treecorr.GGCorrelation(**self._binning, **self._threads)
+            ss_ww.process(star_w)
+            # Cross-correlations count ordered pairs (i, j) and (j, i), so ss.weight is
+            # sum_{i!=j} w_i, ss_w2.weight is sum_{i!=j} w_i^2, and auto ss_ww.weight is
+            # 0.5 * sum_{i!=j} w_i w_j.
+            star_shot = (
+                2.0 * multiplicity**2 * ss_w2.weight / ss.weight**2,
+                4.0 * multiplicity**2 * ss_ww.weight / ss.weight**2,
+            )
+        else:
+            ss = treecorr.GGCorrelation(**self._binning, **self._threads)
+            ss.process(star)
+            star_shot = (multiplicity**2 / ss.weight,) * 2
+        self._shot = {"gal": (gal_shot, gal_shot), "star": star_shot}
 
     # ------------------------------------------------------------------
     # Catalogues and measured inputs
@@ -233,19 +346,26 @@ class CovTauTh:
         return cats
 
     @staticmethod
-    def _zero_lag(a, b, repeats=None):
+    def _zero_lag(a, b, repeats=None, weights=None):
         """Covariance per component ``<a1 b1 + a2 b2> / 2`` of two fields on the same points.
 
-        A point enters the covariance of a weighted mean with its squared weight.
-        ``repeats``, shape ``(npair, 2)``, are points at the same position (one star seen in
-        several exposures): everything correlated with one is correlated with the other, so
-        the average runs over their products too.
+        A point enters the covariance of a weighted mean with its squared weight (or with
+        ``weights`` when averaging over galaxy-weighted sky density). ``repeats``, shape
+        ``(npair, 2)``, are points at the same position (one star seen in several
+        exposures): everything correlated with one is correlated with the other, so the
+        average runs over their products too.
         """
-        total, norm = np.sum(a.w**2 * (a.g1 * b.g1 + a.g2 * b.g2)), np.sum(a.w**2)
-        if repeats is not None:
+        w = a.w**2 if weights is None else np.asarray(weights, dtype=float)
+        total, norm = np.sum(w * (a.g1 * b.g1 + a.g2 * b.g2)), np.sum(w)
+        if repeats is not None and len(repeats):
             for i, j in (repeats.T, repeats.T[::-1]):
-                total += np.sum(a.g1[i] * b.g1[j] + a.g2[i] * b.g2[j])
-            norm += 2 * len(repeats)
+                if weights is None:
+                    total += np.sum(a.g1[i] * b.g1[j] + a.g2[i] * b.g2[j])
+                else:
+                    total += np.sum(w[i] * (a.g1[i] * b.g1[j] + a.g2[i] * b.g2[j]))
+            norm += 2 * len(repeats) if weights is None else float(
+                np.sum(w[repeats[:, 0]]) + np.sum(w[repeats[:, 1]])
+            )
         return float(0.5 * total / norm)
 
     def _measure(self, *cats):
@@ -257,7 +377,7 @@ class CovTauTh:
         gg.process(*cats)
         return (gg.meanr, gg.xip), (gg.meanr, gg.xim)
 
-    def _set_densities(self, gal, star, multiplicity):
+    def _set_densities(self, gal, star, multiplicity, star_w=None, w_s=None):
         """Densities of galaxy-star and star-star pairs on the sky, and their moments.
 
         An estimator averages a field product over the sky with the weight
@@ -285,7 +405,7 @@ class CovTauTh:
             return np.bincount(pix[k], weights=w, minlength=npix).astype(float)
 
         n_star, first = count("s"), {"gal": count("g", gal.w)}
-        first["star"] = n_star
+        first["star"] = n_star if w_s is None else count("s", w_s)
         weight = {k: n * n_star / np.sum(n * n_star) for k, n in first.items()}
 
         ra, dec = hp.pix2ang(self.nside, np.arange(npix), lonlat=True)
@@ -328,7 +448,7 @@ class CovTauTh:
 
         # Pairs over those of the density maps, whose pixels hide how stars cluster.
         excess = {}
-        for k, cat in (("star", star), ("gal", gal)):
+        for k, cat in (("star", star if star_w is None else star_w), ("gal", gal)):
             nn = treecorr.NNCorrelation(
                 nbins=16,
                 min_sep=R_MIN,
@@ -419,10 +539,10 @@ class CovTauTh:
         measure = np.pi * self._radii * np.interp(self._radii, *self._overlap[k1, k2])
         # Each pairing: two field pairs, each with the points its fields are read at. The
         # second field of an estimator is always read at a star.
-        for side1, side2 in (
+        for pairing, (side1, side2) in enumerate((
             (((a, c), (k1, k2)), ((b, d), ("star", "star"))),
             (((a, d), (k1, "star")), ((b, c), ("star", k2))),
-        ):
+        )):
             pair1, pair2 = side1[0], side2[0]
             if pair1 not in self._xi or pair2 not in self._xi:
                 continue  # galaxy shapes are uncorrelated with the star fields
@@ -454,7 +574,7 @@ class CovTauTh:
                     (self._sigma[pair], 0.5 * self._floor[pair])
                     for pair in (pair1, pair2)
                 )
-                block += np.diag(self._shot[k1] * (s1 * s2 + s1 * f2 + f1 * s2))
+                block += np.diag(self._shot[k1][pairing] * (s1 * s2 + s1 * f2 + f1 * s2))
         return block
 
     # ------------------------------------------------------------------
