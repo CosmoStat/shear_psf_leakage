@@ -18,7 +18,6 @@ import astropy.coordinates as coords
 from cs_util import args as cs_args
 from cs_util import calc
 from cs_util import cat as cs_cat
-from cs_util import cosmo as cs_cos
 from cs_util import logging, plots
 from lmfit import Parameters, minimize
 from uncertainties import unumpy
@@ -48,11 +47,74 @@ def get_theo_xi(theta, dndz_path):
         xi_-
 
     """
+    from cs_util import cosmo as cs_cos
+
     z, nz, _ = cs_cat.read_dndz(dndz_path)
     cosmo = cs_cos.get_cosmo_default()
     xi_p, xi_m = cs_cos.xipm_theo(theta, cosmo, z, nz)
 
     return xi_p, xi_m
+
+
+def _to_arcmin_array(theta):
+    """Convert angular scales (float array in arcmin or Astropy Quantity) to float arcmin."""
+    if isinstance(theta, units.Quantity):
+        return np.asarray(theta.to_value(units.arcmin), dtype=float)
+    return np.asarray(theta, dtype=float)
+
+
+def _evaluate_xi_theo(xi_theo, theta_arcmin):
+    """Evaluate caller-supplied ``(theta, xi_p, xi_m)`` (arcmin or Quantity) at ``theta_arcmin``."""
+    theta_raw, xi_p_raw, xi_m_raw = xi_theo
+    theta_in = _to_arcmin_array(theta_raw)
+    xi_p_in = np.asarray(xi_p_raw, dtype=float)
+    xi_m_in = np.asarray(xi_m_raw, dtype=float)
+    if (
+        theta_in.ndim != 1
+        or xi_p_in.shape != theta_in.shape
+        or xi_m_in.shape != theta_in.shape
+        or len(theta_in) == 0
+    ):
+        raise ValueError(
+            "xi_theo arrays (theta, xi_p, xi_m) must be non-empty 1D arrays "
+            "of matching length"
+        )
+    if not (
+        np.all(np.isfinite(theta_in))
+        and np.all(theta_in > 0)
+        and np.all(np.isfinite(xi_p_in))
+        and np.all(np.isfinite(xi_m_in))
+    ):
+        raise ValueError(
+            "xi_theo arrays (theta, xi_p, xi_m) must be finite with "
+            "strictly positive theta"
+        )
+
+    theta_target = _to_arcmin_array(theta_arcmin)
+    if not (np.all(np.isfinite(theta_target)) and np.all(theta_target > 0)):
+        raise ValueError(
+            "Measured theta values must be finite and strictly positive"
+        )
+
+    rtol = 1e-9
+    if len(theta_in) == len(theta_target) and np.allclose(
+        theta_in, theta_target, rtol=rtol, atol=0.0
+    ):
+        return xi_p_in.copy(), xi_m_in.copy()
+
+    order = np.argsort(theta_in)
+    theta_s, xi_p_s, xi_m_s = theta_in[order], xi_p_in[order], xi_m_in[order]
+    if (
+        theta_target.min() < theta_s[0] * (1.0 - rtol)
+        or theta_target.max() > theta_s[-1] * (1.0 + rtol)
+    ):
+        raise ValueError(
+            f"Measured theta [{theta_target.min():.3g}, "
+            f"{theta_target.max():.3g}] arcmin falls outside theory grid "
+            f"[{theta_s[0]:.3g}, {theta_s[-1]:.3g}] arcmin"
+        )
+    log_t, log_g = np.log(theta_target), np.log(theta_s)
+    return np.interp(log_t, log_g, xi_p_s), np.interp(log_t, log_g, xi_m_s)
 
 
 # MKDEBUG TODO: make class function
@@ -145,11 +207,21 @@ class LeakageScale:
 
     """
 
-    def __init__(self):
+    def __init__(self, xi_theo=None):
+        """Initialise scale-dependent leakage runner.
+
+        Parameters
+        ----------
+        xi_theo : tuple of array-like, optional
+            Caller-supplied theory ``(theta, xi_p, xi_m)`` arrays with
+            ``theta`` in arcminutes. When omitted, :meth:`do_xi_sys` falls back
+            to :func:`get_theo_xi` using ``cs_util.cosmo``.
+        """
         # Set default parameters
         self.params_default()
         self.dat_shear = None
         self.dat_PSF = None
+        self.xi_theo = xi_theo
 
     def set_params_from_command_line(self, args):
         """Set Params From Command Line.
@@ -270,8 +342,8 @@ class LeakageScale:
             raise ValueError("No input shear catalogue given")
         if not self._params["input_path_PSF"]:
             raise ValueError("No input star/PSF catalogue given")
-        if not self._params["dndz_path"]:
-            raise ValueError("No input n(z) file given")
+        if not self._params["dndz_path"] and self.xi_theo is None:
+            raise ValueError("No input n(z) file or theory xi_pm given")
 
         if "verbose" not in self._params:
             self._params["verbose"] = False
@@ -1184,20 +1256,32 @@ class LeakageScale:
         # Write to disk
         self.save_alpha_matrix()
 
-    def do_xi_sys(self):
+    def do_xi_sys(self, xi_theo=None):
         """Do Xi Sys.
 
         Compute, plot, and save xi_sys function.
+
+        Parameters
+        ----------
+        xi_theo : tuple of array-like, optional
+            Optional ``(theta, xi_p, xi_m)`` theory arrays (``theta`` in
+            arcminutes) overriding ``self.xi_theo``. When neither is provided,
+            falls back to :func:`get_theo_xi` using ``cs_util.cosmo``.
 
         """
         # Compute xi_sys
         self.compute_xi_sys()
 
-        # Compute theoretical model for the 2PCF
-
-        # Treecorr output scales are in arc minutes
-        theta = self.r_corr_gp.meanr * units.arcmin
-        xi_p_theo, xi_m_theo = get_theo_xi(theta, self._params["dndz_path"])
+        # Obtain theoretical model for the 2PCF
+        theory = self.xi_theo if xi_theo is None else xi_theo
+        if theory is not None:
+            xi_p_theo, xi_m_theo = _evaluate_xi_theo(
+                theory, self.r_corr_gp.meanr
+            )
+        else:
+            # Standalone fallback: Treecorr output scales are in arcminutes
+            theta = self.r_corr_gp.meanr * units.arcmin
+            xi_p_theo, xi_m_theo = get_theo_xi(theta, self._params["dndz_path"])
 
         # Plot
         self.plot_xi_sys()
