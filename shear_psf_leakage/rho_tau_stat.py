@@ -284,7 +284,7 @@ class Catalogs:
             return fits.getdata(cat, ext=hdu)
         return cat
 
-    def get_cat_fields(self, cat, cat_type):
+    def get_cat_fields(self, cat, cat_type, mask=None):
         """
         Get Cat Fields
 
@@ -296,6 +296,9 @@ class Catalogs:
             catalogue of galaxies or stars. Type should match the cat_type given in argument.
         cat_type : str
             catalogue type, allowed are 'gal', 'psf', 'psf_error' or 'psf_size_error'
+        mask : array of bool, optional
+            Galaxy selection used for the weighted mean. Returned fields
+            retain all rows; ``build_catalog`` applies the selection.
 
         Returns
         -------
@@ -337,11 +340,12 @@ class Catalogs:
                 weights = cat[self._params["w_col"]]
             else:
                 weights = np.ones_like(ra)
+            selected = slice(None) if mask is None else mask
             g1 = cat[self._params["e1_col"]] - np.average(
-                cat[self._params["e1_col"]], weights=weights
+                cat[self._params["e1_col"]][selected], weights=weights[selected]
             )
             g2 = cat[self._params["e2_col"]] - np.average(
-                cat[self._params["e2_col"]], weights=weights
+                cat[self._params["e2_col"]][selected], weights=weights[selected]
             )
             if self._params.get("R11", None) is not None:
                 g1 /= self._params["R11"]
@@ -453,7 +457,7 @@ class Catalogs:
         if patch_seed is None:
             patch_seed = self._params.get("patch_seed", DEFAULT_PATCH_SEED)
 
-        ra, dec, g1, g2, weights = self.get_cat_fields(cat, cat_type)
+        ra, dec, g1, g2, weights = self.get_cat_fields(cat, cat_type, mask=mask)
 
         if mask is None:
             mask = np.ones_like(ra, dtype=bool)
