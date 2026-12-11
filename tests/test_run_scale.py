@@ -138,7 +138,40 @@ def test_evaluate_xi_theo_validation():
         run_scale._evaluate_xi_theo((theta, theta, np.array([1.0])), theta)
     with pytest.raises(ValueError, match="strictly positive"):
         run_scale._evaluate_xi_theo((np.array([0.0, 10.0]), theta, theta), theta)
+    with pytest.raises(ValueError, match="finite"):
+        run_scale._evaluate_xi_theo((np.array([np.nan, 10.0]), theta, theta), theta)
+    with pytest.raises(ValueError, match="finite"):
+        run_scale._evaluate_xi_theo((np.array([5.0, np.inf]), theta, theta), theta)
+    with pytest.raises(ValueError, match="finite"):
+        run_scale._evaluate_xi_theo((theta, np.array([1.0, np.nan]), theta), theta)
+    with pytest.raises(ValueError, match="finite"):
+        run_scale._evaluate_xi_theo((theta, theta, theta), np.array([5.0, np.nan]))
     with pytest.raises(ValueError, match="falls outside theory grid"):
         run_scale._evaluate_xi_theo(
             (np.array([10.0, 30.0]), theta, theta), np.array([5.0, 20.0])
         )
+
+
+def test_evaluate_xi_theo_converts_quantity_and_tolerates_endpoint_rounding():
+    theta_amin = np.array([2.0, 10.0, 50.0])
+    xi_p = np.array([4e-5, 1e-5, 2.5e-6])
+    xi_m = np.array([8e-6, 5e-6, 1.5e-6])
+
+    # Quantity in degrees is converted to arcmin rather than stripped
+    got_p, got_m = run_scale._evaluate_xi_theo(
+        (theta_amin * units.arcmin.to(units.deg) * units.deg, xi_p, xi_m),
+        theta_amin,
+    )
+    np.testing.assert_allclose(got_p, xi_p, rtol=1e-12)
+    np.testing.assert_allclose(got_m, xi_m, rtol=1e-12)
+
+    # Dense grid with 1e-12 rounding past nominal endpoints still interpolates
+    theta_fine = np.geomspace(2.0 * (1.0 + 1e-12), 50.0 * (1.0 - 1e-12), 50)
+    xi_p_fine = 1e-5 * np.log(theta_fine) + 1e-4
+    xi_m_fine = 5e-6 * np.log(theta_fine) + 5e-5
+    got_p2, got_m2 = run_scale._evaluate_xi_theo(
+        ((theta_fine / 60.0) * units.deg, xi_p_fine, xi_m_fine),
+        theta_amin,
+    )
+    np.testing.assert_allclose(got_p2, 1e-5 * np.log(theta_amin) + 1e-4, rtol=1e-9)
+    np.testing.assert_allclose(got_m2, 5e-6 * np.log(theta_amin) + 5e-5, rtol=1e-9)

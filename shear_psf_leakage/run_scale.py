@@ -56,9 +56,19 @@ def get_theo_xi(theta, dndz_path):
     return xi_p, xi_m
 
 
+def _to_arcmin_array(theta):
+    """Convert angular scales (float array in arcmin or Astropy Quantity) to float arcmin."""
+    if isinstance(theta, units.Quantity):
+        return np.asarray(theta.to_value(units.arcmin), dtype=float)
+    return np.asarray(theta, dtype=float)
+
+
 def _evaluate_xi_theo(xi_theo, theta_arcmin):
-    """Evaluate caller-supplied ``(theta, xi_p, xi_m)`` (arcmin) at ``theta_arcmin``."""
-    theta_in, xi_p_in, xi_m_in = (np.asarray(a, dtype=float) for a in xi_theo)
+    """Evaluate caller-supplied ``(theta, xi_p, xi_m)`` (arcmin or Quantity) at ``theta_arcmin``."""
+    theta_raw, xi_p_raw, xi_m_raw = xi_theo
+    theta_in = _to_arcmin_array(theta_raw)
+    xi_p_in = np.asarray(xi_p_raw, dtype=float)
+    xi_m_in = np.asarray(xi_m_raw, dtype=float)
     if (
         theta_in.ndim != 1
         or xi_p_in.shape != theta_in.shape
@@ -69,18 +79,35 @@ def _evaluate_xi_theo(xi_theo, theta_arcmin):
             "xi_theo arrays (theta, xi_p, xi_m) must be non-empty 1D arrays "
             "of matching length"
         )
-    if np.any(theta_in <= 0):
-        raise ValueError("xi_theo theta values must be strictly positive")
+    if not (
+        np.all(np.isfinite(theta_in))
+        and np.all(theta_in > 0)
+        and np.all(np.isfinite(xi_p_in))
+        and np.all(np.isfinite(xi_m_in))
+    ):
+        raise ValueError(
+            "xi_theo arrays (theta, xi_p, xi_m) must be finite with "
+            "strictly positive theta"
+        )
 
-    theta_target = np.asarray(theta_arcmin, dtype=float)
+    theta_target = _to_arcmin_array(theta_arcmin)
+    if not (np.all(np.isfinite(theta_target)) and np.all(theta_target > 0)):
+        raise ValueError(
+            "Measured theta values must be finite and strictly positive"
+        )
+
+    rtol = 1e-9
     if len(theta_in) == len(theta_target) and np.allclose(
-        theta_in, theta_target, rtol=1e-9, atol=0.0
+        theta_in, theta_target, rtol=rtol, atol=0.0
     ):
         return xi_p_in.copy(), xi_m_in.copy()
 
     order = np.argsort(theta_in)
     theta_s, xi_p_s, xi_m_s = theta_in[order], xi_p_in[order], xi_m_in[order]
-    if theta_target.min() < theta_s[0] or theta_target.max() > theta_s[-1]:
+    if (
+        theta_target.min() < theta_s[0] * (1.0 - rtol)
+        or theta_target.max() > theta_s[-1] * (1.0 + rtol)
+    ):
         raise ValueError(
             f"Measured theta [{theta_target.min():.3g}, "
             f"{theta_target.max():.3g}] arcmin falls outside theory grid "
