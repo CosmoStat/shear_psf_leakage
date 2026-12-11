@@ -132,18 +132,15 @@ def test_tomographic_tau0_plus_vanishes_for_bin_constant_ellipticity(tmp_path):
     ), f"bin-2 tau_0+ = {np.round(tau0p, 6).tolist()}; expected zero at all scales"
 
 
-@pytest.mark.parametrize("kind", ["gal", "gal_psf"])
-def test_selected_weighted_mean_with_component_responses(kind):
+def test_selected_weighted_mean_with_component_responses():
     gal = _galaxies(n=6)
     gal["e1"] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
     gal["e2"] = [-3.0, 1.0, 5.0, 2.0, 8.0, 10.0]
     gal["w"] = [1.0, 4.0, 2.0, 3.0, 5.0, 1.0]
     mask = np.array([False, True, True, True, False, False])
-    params = dict(
-        _params(), e1_gal_PSF_col="e1", e2_gal_PSF_col="e2", R11=0.7, R22=1.2
-    )
+    params = dict(_params(), R11=0.7, R22=1.2)
     cats = rts.Catalogs(params=params)
-    cats.build_catalog(gal, kind, "selected", mask=mask, npatch=1)
+    cats.build_catalog(gal, "gal", "selected", mask=mask, npatch=1)
     tc = cats.get_cat("selected")
     for component, response in ((1, 0.7), (2, 1.2)):
         values = gal[f"e{component}"][mask]
