@@ -14,6 +14,7 @@
 import os
 import pickle
 import re
+from types import SimpleNamespace
 
 import matplotlib.pylab as plt
 import numpy as np
@@ -776,82 +777,46 @@ def loss_bias_lin_1d(params, x_data, y_data, err):
     return residuals
 
 
-def loss_bias_2d(params, x_data, y_data, err, order, mix):
-    """Loss Bias 2D.
+def _bias_2d_basis(x1, x2, order, mix):
+    """Basis functions of the 2D bias model, one dict per component.
 
-    Loss function for 2D model
-
-    Parameters
-    ----------
-    params : lmfit.Parameters
-        fit parameters
-    x_data : numpy.ndarray
-        two-component x-values of the data
-    y_data : numpy.ndarray
-        two-component y-values of the data
-    err : numpy.ndarray
-        error values of the data, assumed the same for both components
-    order : str
-        order of fit
-    mix : bool
-        mixing of components if True
-
-    Raises
-    ------
-    IndexError :
-        if input arrays x1_data and x2_data have different lenght
-
-    Returns
-    -------
-    numpy.ndarray
-        residuals
-
+    Each dict maps a parameter name of `func_bias_2d` to the function of
+    ``(x1, x2)`` it multiplies in that component.
     """
-    # Get x and y values of the input data
-    x1_data = x_data[0]
-    x2_data = x_data[1]
-    y1_data = y_data[0]
-    y2_data = y_data[1]
-
-    if len(x1_data) != len(x2_data):
-        raise IndexError("Length of both data components has to be equal")
-
-    # Get model 1D y1 and y2 components
-    y1_model, y2_model = func_bias_2d(params, x1_data, x2_data, order=order, mix=mix)
-
-    # Compute residuals between data and model
-    res1 = (y1_model - y1_data) / err
-    res2 = (y2_model - y2_data) / err
-
-    # Concatenate both components
-    residuals = np.concatenate([res1, res2])
-
-    return residuals
+    one = np.ones_like(x1)
+    basis1 = {"a11": x1, "c1": one}
+    basis2 = {"a22": x2, "c2": one}
+    if mix:
+        basis1["a12"] = x2
+        basis2["a21"] = x1
+    if order == "quad":
+        basis1["q111"] = x1**2
+        basis2["q222"] = x2**2
+        if mix:
+            basis1["q112"] = x1 * x2
+            basis1["q122"] = x2**2
+            basis2["q212"] = x1 * x2
+            basis2["q211"] = x1**2
+    return basis1, basis2
 
 
 def print_fit_report(res, file=None):
     """Print Fit Report.
 
-    Print report of minimizing result.
+    Print goodness-of-fit statistics of a fit.
 
     Parameters
     ----------
-    res : class lmfit.MinimizerResult
-        results of the minization
+    res : object
+        fit result with attributes ``chisqr``, ``redchi``, ``aic`` and ``bic``,
+        such as a `lmfit.minimizer.MinimizerResult`
     file : filehandler, optional
         output to file; if `None` (default) output to `stdout`
 
     """
-    # chi^2
     print(f"chi^2 = {res.chisqr}", file=file)
-
-    # Reduced chi^2
     print(f"reduced chi^2 = {res.redchi}", file=file)
-
-    # Akaike Information Criterium
     print(f"aic = {res.aic}", file=file)
-
-    # Bayesian Information Criterium
     print(f"bic = {res.bic}", file=file)
 
 
@@ -863,11 +828,18 @@ def corr_2d(
     mix=False,
     stats_file=None,
     verbose=False,
+    chunk_size=10_000_000,
 ):
     """Corr 2D.
 
-    Compute and plot 2D linear and quadratic correlations of (y1, y2) as
-    function of (x1, x2).
+    Fit the 2D linear or quadratic model `func_bias_2d` of (y1, y2) as a
+    function of (x1, x2) by weighted least squares.
+
+    The model is linear in its parameters, so the fit solves the normal
+    equations, accumulated over chunks of ``chunk_size`` objects; memory and
+    run time are linear in the number of objects. The two components share no
+    parameter and are solved separately. Standard errors are those of the
+    weighted fit, scaled by the reduced chi^2 of both components together.
 
     Parameters
     ----------
@@ -885,56 +857,73 @@ def corr_2d(
         output file for statistics
     verbose : bool, optional
         verbose output if ``True``; default is ``False``
+    chunk_size : int, optional
+        number of objects per chunk of the normal-equation sums
 
     Returns
     -------
     lmfit.Parameters
-        best-fit parameters
+        best-fit parameters with their standard errors
 
     """
     if len(y) != 2 or len(x) != 2:
         raise IndexError("Input data needs to have two components")
-    if any(len(y[0]) != c for c in {len(y[1]), len(x[0]), len(x[1])}):
+    n_obj = len(y[0])
+    if any(len(y[1]) != n_obj or len(x[c]) != n_obj for c in (0, 1)):
         raise IndexError("Input data has inconsistent length")
 
-    # Initialise parameters of model to fit
+    names = [list(b) for b in _bias_2d_basis(np.zeros(1), np.zeros(1), order, mix)]
+    normal = [np.zeros((len(n), len(n))) for n in names]
+    proj = [np.zeros(len(n)) for n in names]
+    yy = np.zeros(2)
+
+    for start in range(0, n_obj, chunk_size):
+        sl = slice(start, start + chunk_size)
+        x1, x2 = (np.asarray(x[c][sl], dtype=float) for c in (0, 1))
+        w = (
+            np.ones_like(x1)
+            if weights is None
+            else np.asarray(weights[sl], dtype=float)
+        )
+        for c, basis in enumerate(_bias_2d_basis(x1, x2, order, mix)):
+            design = np.column_stack(list(basis.values()))
+            yc = np.asarray(y[c][sl], dtype=float)
+            wd = design * w[:, None]
+            normal[c] += wd.T @ design
+            proj[c] += wd.T @ yc
+            yy[c] += np.dot(w * yc, yc)
+
+    coeffs = [np.linalg.solve(normal[c], proj[c]) for c in (0, 1)]
+    chisqr = float(sum(yy[c] - proj[c] @ coeffs[c] for c in (0, 1)))
+    ndata = 2 * n_obj
+    nvarys = sum(len(n) for n in names)
+    redchi = chisqr / (ndata - nvarys)
+
     params = Parameters()
+    for c in (0, 1):
+        stderr = np.sqrt(np.diag(np.linalg.inv(normal[c])) * redchi)
+        for name, value, err in zip(names[c], coeffs[c], stderr):
+            params.add(name, value=value)
+            params[name].stderr = err
 
-    val_init = 0.0
-
-    # Affine parameters
-    for p_affine in ["a11", "a22", "c1", "c2"]:
-        params.add(p_affine, value=val_init)
-
-    if mix:
-        # Linear mixing pararmeters
-        params.add("a12", value=val_init)
-        params.add("a21", value=val_init)
-
-    if order == "quad":
-        # Quadratic parameters
-        for p_quad in ["q111", "q222"]:
-            params.add(p_quad, value=val_init)
-
-        if mix:
-            # Quadratic mixing parameters
-            for p_quad_mix in ["q112", "q122", "q212", "q211"]:
-                params.add(p_quad_mix, value=val_init)
-
-    # Mininise loss function
-    err = 1 / np.sqrt(weights) if weights is not None else np.ones_like(y[0])
-    res = minimize(loss_bias_2d, params, args=(x, y, err, order, mix))
+    neg2_log_likel = ndata * np.log(chisqr / ndata)
+    stats = SimpleNamespace(
+        chisqr=chisqr,
+        redchi=redchi,
+        aic=neg2_log_likel + 2 * nvarys,
+        bic=neg2_log_likel + np.log(ndata) * nvarys,
+    )
     if stats_file:
         print_stats(
             f"2D fit order={order} mix={mix}:",
             stats_file,
             verbose=verbose,
         )
-        print_fit_report(res, file=stats_file)
+        print_fit_report(stats, file=stats_file)
     if verbose:
-        print_fit_report(res)
+        print_fit_report(stats)
 
-    return res.params
+    return params
 
 
 def affine_corr(
