@@ -30,6 +30,7 @@ Author: Sacha Guerrini
 """
 
 import os
+import warnings
 from functools import cached_property
 
 import healpy as hp
@@ -541,6 +542,30 @@ def residual_cov(theta, v0, w):
     return v0 + np.einsum("i,j,ijab->ab", theta, theta, w)
 
 
+def _ensure_psd(cov):
+    """Floor non-positive eigenvalues of ``cov`` in correlation space, leaving PSD matrices unchanged."""
+    cov = np.asarray(cov, dtype=float)
+    sym = 0.5 * (cov + cov.T)
+    diag = np.diag(sym)
+    if not np.all(diag > 0):
+        raise ValueError("covariance diagonal must be strictly positive")
+    scale = np.sqrt(diag)
+    corr = sym / np.outer(scale, scale)
+    eigvals, eigvecs = np.linalg.eigh(corr)
+    if eigvals[0] > 0.0:
+        return cov
+    floor = eigvals[eigvals > 0.0][0]
+    warnings.warn(
+        f"Covariance is not positive definite (min correlation eigenvalue {eigvals[0]:.3g}); "
+        f"flooring to {floor:.3g}.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    fixed = (eigvecs * np.maximum(eigvals, floor)) @ eigvecs.T
+    fixed *= np.outer(scale, scale)
+    return 0.5 * (fixed + fixed.T)
+
+
 def fit_leakage(design, tau, v0, w=None):
     """
     Least-squares fit of ``tau = design @ theta`` with the residual covariance ``V(theta)``.
@@ -573,6 +598,7 @@ def fit_leakage(design, tau, v0, w=None):
     """
     design = np.asarray(design, dtype=float)
     tau = np.asarray(tau, dtype=float)
+    v0 = _ensure_psd(v0)
     nparam = design.shape[1]
     v0_inv_x = np.linalg.solve(v0, design)
     fisher = design.T @ v0_inv_x
