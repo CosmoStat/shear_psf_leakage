@@ -20,7 +20,8 @@ import matplotlib.pylab as plt
 import numpy as np
 from astropy.io import fits
 from cs_util import args as cs_args
-from lmfit import Parameters, minimize
+from lmfit import Parameters
+from scipy.linalg import solve_triangular
 from uncertainties import ufloat
 
 
@@ -358,33 +359,6 @@ def func_bias_quad_1D(params, x_data):
     return y_model
 
 
-def loss_bias_quad_1d(params, x_data, y_data, err):
-    """Loss Bias quad 1D.
-
-    Loss function for Quadratic 1D model
-
-    Parameters
-    ----------
-    params : lmfit.Parameters
-        fit parameters
-    x_data : numpy.ndarray
-        x-values of the data
-    y_data : numpy.ndarray
-        y-values of the data
-    err : numpy.ndarray
-        error values of the data
-
-    Returns
-    -------
-    numpy.ndarray
-        residuals
-
-    """
-    y_model = func_bias_quad_1D(params, x_data)
-    residuals = (y_model - y_data) / err
-    return residuals
-
-
 def quad_corr_quant(
     x,
     y,
@@ -528,27 +502,29 @@ def quad_corr_quant(
     m_err = []
     q_err = []
     plt.figure(figsize=(10, 6))
+
+    def _quad_cols(sl):
+        xc = np.asarray(x[sl], dtype=float)
+        return (xc**2, xc, np.ones_like(xc))
+
     for jdx in range(len(y)):
+        coeffs, cov_diag, rss = _wls_qr(_quad_cols, y[jdx], weights, size_all)
+        stderr = np.sqrt(cov_diag * (rss / (size_all - 3)))
         params = Parameters()
-        params.add("q", value=0.01)
-        params.add("m", value=0.01)
-        params.add("c", value=0.01)
+        for name, val, err in zip(("q", "m", "c"), coeffs, stderr):
+            params.add(name, value=float(val))
+            params[name].stderr = float(err)
 
-        # Optimize parameters
-        res = minimize(
-            loss_bias_quad_1d, params, args=(x, y[jdx], 1 / np.sqrt(weights))
-        )
-
-        qslope.append(res.params["q"].value)
-        slope.append(res.params["m"].value)
+        qslope.append(params["q"].value)
+        slope.append(params["m"].value)
 
         ticks_names.append(f"{xlabel}_e_{jdx + 1}")
-        q_dm = ufloat(res.params["q"].value, res.params["q"].stderr)
-        m_dm = ufloat(res.params["m"].value, res.params["m"].stderr)
-        c_dc = ufloat(res.params["c"].value, res.params["c"].stderr)
+        q_dm = ufloat(params["q"].value, params["q"].stderr)
+        m_dm = ufloat(params["m"].value, params["m"].stderr)
+        c_dc = ufloat(params["c"].value, params["c"].stderr)
 
-        q_err.append(res.params["q"].stderr)
-        m_err.append(res.params["m"].stderr)
+        q_err.append(params["q"].stderr)
+        m_err.append(params["m"].stderr)
 
         label = (
             rf"${qlabel[jdx]}={q_dm: .2ugL}, {mlabel[jdx]}={m_dm: .2ugL},"
@@ -557,7 +533,7 @@ def quad_corr_quant(
 
         plt.plot(
             x_bin,
-            func_bias_quad_1D(res.params, x_bin),
+            func_bias_quad_1D(params, x_bin),
             c=colors[jdx],
             label=label,
         )
@@ -777,6 +753,28 @@ def loss_bias_lin_1d(params, x_data, y_data, err):
     return residuals
 
 
+def _wls_qr(columns_fn, y, weights, n_obj, chunk_size=1_000_000):
+    """Chunked tall-skinny QR weighted least squares.
+
+    Returns ``(coeffs, cov_diag, rss)`` where ``cov_diag`` is the diagonal of
+    ``(X^T W X)^-1`` (unscaled by reduced chi^2) and ``rss >= 0`` is the
+    weighted residual sum of squares.
+    """
+    r = None
+    for start in range(0, n_obj, chunk_size):
+        sl = slice(start, start + chunk_size)
+        aug = np.column_stack([*columns_fn(sl), np.asarray(y[sl], dtype=float)])
+        if weights is not None:
+            aug *= np.sqrt(np.asarray(weights[sl], dtype=float))[:, None]
+        r = np.linalg.qr(aug if r is None else np.vstack([r, aug]), mode="r")
+    p = r.shape[1] - 1
+    coeffs = solve_triangular(r[:p, :p], r[:p, p])
+    inv_r = solve_triangular(r[:p, :p], np.eye(p))
+    cov_diag = np.sum(inv_r**2, axis=1)
+    rss = float(r[p, p] ** 2) if r.shape[0] > p else 0.0
+    return coeffs, cov_diag, rss
+
+
 def _bias_2d_basis(x1, x2, order, mix):
     """Basis functions of the 2D bias model, one dict per component.
 
@@ -828,18 +826,18 @@ def corr_2d(
     mix=False,
     stats_file=None,
     verbose=False,
-    chunk_size=10_000_000,
+    chunk_size=1_000_000,
 ):
     """Corr 2D.
 
     Fit the 2D linear or quadratic model `func_bias_2d` of (y1, y2) as a
     function of (x1, x2) by weighted least squares.
 
-    The model is linear in its parameters, so the fit solves the normal
-    equations, accumulated over chunks of ``chunk_size`` objects; memory and
-    run time are linear in the number of objects. The two components share no
-    parameter and are solved separately. Standard errors are those of the
-    weighted fit, scaled by the reduced chi^2 of both components together.
+    The model is linear in its parameters, so the fit uses chunked tall-skinny
+    QR over chunks of ``chunk_size`` objects; memory and run time are linear in
+    the number of objects. The two components share no parameter and are solved
+    separately. Standard errors are those of the weighted fit, scaled by the
+    reduced chi^2 of both components together.
 
     Parameters
     ----------
@@ -858,7 +856,7 @@ def corr_2d(
     verbose : bool, optional
         verbose output if ``True``; default is ``False``
     chunk_size : int, optional
-        number of objects per chunk of the normal-equation sums
+        number of objects per QR chunk
 
     Returns
     -------
@@ -872,41 +870,32 @@ def corr_2d(
     if any(len(y[1]) != n_obj or len(x[c]) != n_obj for c in (0, 1)):
         raise IndexError("Input data has inconsistent length")
 
-    names = [list(b) for b in _bias_2d_basis(np.zeros(1), np.zeros(1), order, mix)]
-    normal = [np.zeros((len(n), len(n))) for n in names]
-    proj = [np.zeros(len(n)) for n in names]
-    yy = np.zeros(2)
+    names = [
+        list(b) for b in _bias_2d_basis(np.zeros(1), np.zeros(1), order, mix)
+    ]
 
-    for start in range(0, n_obj, chunk_size):
-        sl = slice(start, start + chunk_size)
-        x1, x2 = (np.asarray(x[c][sl], dtype=float) for c in (0, 1))
-        w = (
-            np.ones_like(x1)
-            if weights is None
-            else np.asarray(weights[sl], dtype=float)
-        )
-        for c, basis in enumerate(_bias_2d_basis(x1, x2, order, mix)):
-            design = np.column_stack(list(basis.values()))
-            yc = np.asarray(y[c][sl], dtype=float)
-            wd = design * w[:, None]
-            normal[c] += wd.T @ design
-            proj[c] += wd.T @ yc
-            yy[c] += np.dot(w * yc, yc)
+    def _cols(comp):
+        def fn(sl):
+            x1 = np.asarray(x[0][sl], dtype=float)
+            x2 = np.asarray(x[1][sl], dtype=float)
+            return _bias_2d_basis(x1, x2, order, mix)[comp].values()
 
-    coeffs = [np.linalg.solve(normal[c], proj[c]) for c in (0, 1)]
-    chisqr = float(sum(yy[c] - proj[c] @ coeffs[c] for c in (0, 1)))
+        return fn
+
+    fits = [_wls_qr(_cols(c), y[c], weights, n_obj, chunk_size) for c in (0, 1)]
+    chisqr = sum(fit[2] for fit in fits)
     ndata = 2 * n_obj
     nvarys = sum(len(n) for n in names)
     redchi = chisqr / (ndata - nvarys)
 
     params = Parameters()
-    for c in (0, 1):
-        stderr = np.sqrt(np.diag(np.linalg.inv(normal[c])) * redchi)
-        for name, value, err in zip(names[c], coeffs[c], stderr):
-            params.add(name, value=value)
-            params[name].stderr = err
+    for c, (coeffs, cov_diag, _) in enumerate(fits):
+        stderr = np.sqrt(cov_diag * redchi)
+        for name, value, err in zip(names[c], coeffs, stderr):
+            params.add(name, value=float(value))
+            params[name].stderr = float(err)
 
-    neg2_log_likel = ndata * np.log(chisqr / ndata)
+    neg2_log_likel = ndata * np.log(chisqr / ndata) if chisqr > 0 else -np.inf
     stats = SimpleNamespace(
         chisqr=chisqr,
         redchi=redchi,
@@ -1066,23 +1055,28 @@ def affine_corr(
     m_err_arr = []
     tick_name_arr = []
 
-    for jdx in range(len(y)):
-        params = Parameters()
-        params.add("m", value=0.01)
-        params.add("c", value=0.01)
-        res = minimize(loss_bias_lin_1d, params, args=(x, y[jdx], 1 / np.sqrt(weights)))
+    def _lin_cols(sl):
+        xc = np.asarray(x[sl], dtype=float)
+        return (xc, np.ones_like(xc))
 
-        m_arr.append(res.params["m"].value)
-        # MKDEBUG float required?
-        m_err_arr.append(float(res.params["m"].stderr))
+    for jdx in range(len(y)):
+        coeffs, cov_diag, rss = _wls_qr(_lin_cols, y[jdx], weights, size_all)
+        stderr = np.sqrt(cov_diag * (rss / (size_all - 2)))
+        params = Parameters()
+        for name, val, err in zip(("m", "c"), coeffs, stderr):
+            params.add(name, value=float(val))
+            params[name].stderr = float(err)
+
+        m_arr.append(params["m"].value)
+        m_err_arr.append(params["m"].stderr)
         tick_name_arr.append(f"{xlabel}_e{jdx + 1}")
 
-        m_dm = ufloat(res.params["m"].value, res.params["m"].stderr)
-        c_dc = ufloat(res.params["c"].value, res.params["c"].stderr)
+        m_dm = ufloat(params["m"].value, params["m"].stderr)
+        c_dc = ufloat(params["c"].value, params["c"].stderr)
         label = rf"${mlabel[jdx]}={m_dm: .2ugL}, {clabel[jdx]}={c_dc: .2ugL}$"
         plt.plot(
             x_bin,
-            func_bias_lin_1d(res.params, x_bin),
+            func_bias_lin_1d(params, x_bin),
             c=colors[jdx],
             label=label,
         )
