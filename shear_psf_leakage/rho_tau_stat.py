@@ -13,7 +13,6 @@ import numpy as np
 import treecorr
 from astropy.io import fits
 from astropy.table import Table
-from tqdm import tqdm
 
 #: Seed for the k-means jackknife patch centres when ``params`` has no
 #: ``patch_seed`` entry, so repeated runs on the same input give the same patches.
@@ -284,7 +283,7 @@ class Catalogs:
             return fits.getdata(cat, ext=hdu)
         return cat
 
-    def get_cat_fields(self, cat, cat_type, mask=None):
+    def get_cat_fields(self, cat, cat_type, center=True, mask=None):
         """
         Get Cat Fields
 
@@ -341,12 +340,16 @@ class Catalogs:
             else:
                 weights = np.ones_like(ra)
             selected = slice(None) if mask is None else mask
-            g1 = cat[self._params["e1_col"]] - np.average(
-                cat[self._params["e1_col"]][selected], weights=weights[selected]
-            )
-            g2 = cat[self._params["e2_col"]] - np.average(
-                cat[self._params["e2_col"]][selected], weights=weights[selected]
-            )
+            if center:
+                g1 = cat[self._params["e1_col"]] - np.average(
+                    cat[self._params["e1_col"]][selected], weights=weights[selected]
+                )
+                g2 = cat[self._params["e2_col"]] - np.average(
+                    cat[self._params["e2_col"]][selected], weights=weights[selected]
+                )
+            else:
+                g1 = cat[self._params["e1_col"]]
+                g2 = cat[self._params["e2_col"]]
             if self._params.get("R11", None) is not None:
                 g1 /= self._params["R11"]
             if self._params.get("R22", None) is not None:
@@ -365,18 +368,19 @@ class Catalogs:
             weights = None
 
             if cat_type == "psf":
-                g1 = cat[
-                    self._params["e1_PSF_col"]
-                ]  # - cat[self._params["e1_PSF_col"]].mean()
-                g2 = cat[
-                    self._params["e2_PSF_col"]
-                ]  # - cat[self._params["e2_PSF_col"]].mean()
+                g1 = cat[self._params["e1_PSF_col"]]
+                g2 = cat[self._params["e2_PSF_col"]]
+                if center:
+                    g1 -= np.average(g1)
+                    g2 -= np.average(g2)
 
             elif cat_type == "psf_error":
                 g1 = cat[self._params["e1_star_col"]] - cat[self._params["e1_PSF_col"]]
-                # g1 -= g1.mean()
                 g2 = cat[self._params["e2_star_col"]] - cat[self._params["e2_PSF_col"]]
-                # g2 -= g2.mean()
+
+                if center:
+                    g1 -= np.average(g1)
+                    g2 -= np.average(g2)
 
             elif cat_type == "psf_size_error":
                 size_star = cat[self._params["star_size"]]
@@ -387,17 +391,21 @@ class Catalogs:
                     * (size_star - size_psf)
                     / size_star
                 )
-                # g1 -= g1.mean()
                 g2 = (
                     cat[self._params["e2_star_col"]]
                     * (size_star - size_psf)
                     / size_star
                 )
-                # g2 -= g2.mean()
+                if center:
+                    g1 -= np.average(g1)
+                    g2 -= np.average(g2)
 
             elif cat_type == "psf_fourth_moment":
                 g1 = cat[self._params["M_4_1_psf_col"]]
                 g2 = cat[self._params["M_4_2_psf_col"]]
+                if center:
+                    g1 -= np.average(g1)
+                    g2 -= np.average(g2)
 
             elif cat_type == "psf_fourth_moment_error":
                 g1 = (
@@ -408,6 +416,9 @@ class Catalogs:
                     cat[self._params["M_4_2_star_col"]]
                     - cat[self._params["M_4_2_psf_col"]]
                 )
+                if center:
+                    g1 -= np.average(g1)
+                    g2 -= np.average(g2)
 
         return ra, dec, g1, g2, weights
 
@@ -2073,15 +2084,18 @@ class TauStat:
 
         return fig, ax
 
+
 # Global variables useful for the PSFErrorFit class
 
-RHO_INDEX = np.array([
-    [0, 2, 5, 7, 12],
-    [2, 1, 4, 8, 11],
-    [5, 4, 3, 13, 14],
-    [7, 8, 13, 6, 10],
-    [12, 11, 14, 10, 9],
-])
+RHO_INDEX = np.array(
+    [
+        [0, 2, 5, 7, 12],
+        [2, 1, 4, 8, 11],
+        [5, 4, 3, 13, 14],
+        [7, 8, 13, 6, 10],
+        [12, 11, 14, 10, 9],
+    ]
+)
 TAU_INDEX = np.array([0, 2, 5, 6, 7])
 PARAMS = ["alpha", "beta", "eta", "alpha_4", "beta_4"]
 BOUNDS = {
@@ -2091,6 +2105,7 @@ BOUNDS = {
     "alpha_4": (-20.0, 20.0),
     "beta_4": (-20.0, 20.0),
 }
+
 
 class PSFErrorFit:
     """
@@ -2129,7 +2144,6 @@ class PSFErrorFit:
         self._pos = np.searchsorted(self._rho_ids, self._idx)
         self.init_log_prior()
 
-        
         self.data_directory = data_directory
 
         self.rho_stat_handler.catalogs._output = (
@@ -2200,16 +2214,13 @@ class PSFErrorFit:
             self.cov_rho = cov
         else:
             nbins = len(self.tau_stat_handler.tau_stats["theta"])
-            
+
             file_ids = TAU_INDEX[: len(cov) // nbins]
             keep = np.flatnonzero(np.repeat(np.isin(file_ids, self._tau_ids), nbins))
             assert len(keep) == len(self.params) * nbins, "Wrong tau covariance shape."
             self.cov_tau = cov[np.ix_(keep, keep)]
 
-    def init_log_prior(
-        self,
-        **bounds
-    ):
+    def init_log_prior(self, **bounds):
         """
         init_log_prior
 
@@ -2228,25 +2239,23 @@ class PSFErrorFit:
             given a set of parameters theta.
         """
         bounds = {**BOUNDS, **bounds}
-        self.low, self.high = np.array([
-            bounds[i] for i in self.params 
-        ]).T
+        self.low, self.high = np.array([bounds[i] for i in self.params]).T
 
     ################# Methods building the model #################
     def _rho(self, p_or_m="p"):
-            """
-            _rho
-    
-            Return the relevant rho statistics data stored in the RhoStat class given the sampled parameters.
-    
-            Returns
-            -------
-            np.array
-                Rho statistics data.
-            """
-            stats = self.rho_stat_handler.rho_stats
-            return np.array([stats[f"rho_{i}_{p_or_m}"] for i in self._rho_ids])
-        
+        """
+        _rho
+
+        Return the relevant rho statistics data stored in the RhoStat class given the sampled parameters.
+
+        Returns
+        -------
+        np.array
+            Rho statistics data.
+        """
+        stats = self.rho_stat_handler.rho_stats
+        return np.array([stats[f"rho_{i}_{p_or_m}"] for i in self._rho_ids])
+
     def build_rho_matrix(self, rho=None):
         """
         Build a matrix of rho statistics to get the tau statistics when multiplying with the parameters.
@@ -2277,7 +2286,7 @@ class PSFErrorFit:
         """
         stats = self.tau_stat_handler.tau_stats
         return np.array([stats[f"tau_{i}_p"] for i in self._tau_ids])
-    
+
     def build_tau_vec(self, tau=None):
         """
         Build a vector of tau statistics to get the least squares parameters.
@@ -2331,7 +2340,9 @@ class PSFErrorFit:
         np.array
             The inverse of the covariance matrix.
         """
-        assert self.cov_tau is not None, "Covariance matrix not loaded. Please load it before calling this method."
+        assert self.cov_tau is not None, (
+            "Covariance matrix not loaded. Please load it before calling this method."
+        )
         inv_cov = np.linalg.inv(self.cov_tau)
         if apply_debias:
             debias_factor = (npatch - self.cov_tau.shape[0] - 2) / (npatch - 1)
@@ -2427,7 +2438,7 @@ class PSFErrorFit:
             d = y - X @ theta
             return -0.5 * d @ inv_cov @ d
 
-        # Initialise the parameters to zero if init is None.    
+        # Initialise the parameters to zero if init is None.
         init = np.zeros(ndim) if init is None else np.asarray(init)
         p0 = init + 1e-1 * np.random.randn(nwalkers, ndim)
         sampler = emcee.EnsembleSampler(nwalkers, ndim, log_prob)
@@ -2453,7 +2464,7 @@ class PSFErrorFit:
                 print(f"{name} = {result[1, i]:.4f} +{q[1, i]:.4f} -{q[0, i]:.4f}")
             print("Chi square:", self.eval_chi_square(result[1], npatch, apply_debias))
         return flat_samples, result, q
-    
+
     ################## Least Squares methods #################
     def get_least_squares_params(self, npatch=200, apply_debias=False):
         """
@@ -2471,8 +2482,11 @@ class PSFErrorFit:
         np.array
             Parameters realising the optimum.
         """
-        return self._solve(self.build_rho_matrix(), self.build_tau_vec(),
-                       self._inv_cov(npatch, apply_debias))
+        return self._solve(
+            self.build_rho_matrix(),
+            self.build_tau_vec(),
+            self._inv_cov(npatch, apply_debias),
+        )
 
     def get_least_squares_params_samples(
         self, npatch, apply_debias=False, n_samples=10000, verbose=True
@@ -2506,13 +2520,21 @@ class PSFErrorFit:
         assert self.cov_rho is not None, (
             "Please load a covariance matrix for the rho statistics."
         )
-        rho_draws = np.random.multivariate_normal(self._rho().ravel(), self.cov_rho, n_samples)
-        tau_draws = np.random.multivariate_normal(self.build_tau_vec(), self.cov_tau, n_samples)
+        rho_draws = np.random.multivariate_normal(
+            self._rho().ravel(), self.cov_rho, n_samples
+        )
+        tau_draws = np.random.multivariate_normal(
+            self.build_tau_vec(), self.cov_tau, n_samples
+        )
         inv_cov = self._inv_cov(npatch, apply_debias)
-        samples = np.array([
-            self._solve(self.build_rho_matrix(r.reshape(len(self._rho_ids), -1)), t, inv_cov)
-            for r, t in zip(rho_draws, tau_draws)
-        ])
+        samples = np.array(
+            [
+                self._solve(
+                    self.build_rho_matrix(r.reshape(len(self._rho_ids), -1)), t, inv_cov
+                )
+                for r, t in zip(rho_draws, tau_draws)
+            ]
+        )
         result, q = self.get_mcmc_from_samples(samples)
 
         if verbose:
@@ -2539,22 +2561,22 @@ class PSFErrorFit:
 
     ################### Save and Load methods of the samples #################
     def get_sample_path(self, catalog_id):
-            """Get Sample Path.
-    
-            Return file path of MCMC sample.
-    
-            Parameters
-            ----------
-            catalog_id : str
-                ID of the catalog used for this run
-    
-            Returns
-            -------
-            str
-                file path
-            """
-            file_path = f"{self.rho_stat_handler.catalogs._output}/samples_{catalog_id}.npy"
-            return file_path
+        """Get Sample Path.
+
+        Return file path of MCMC sample.
+
+        Parameters
+        ----------
+        catalog_id : str
+            ID of the catalog used for this run
+
+        Returns
+        -------
+        str
+            file path
+        """
+        file_path = f"{self.rho_stat_handler.catalogs._output}/samples_{catalog_id}.npy"
+        return file_path
 
     def save_samples(self, flat_samples, catalog_id):
         """Save Samples.
@@ -2651,7 +2673,7 @@ class PSFErrorFit:
 
         """
         np.save(self.get_sample_path(catalog_id), theta)
-    
+
     #################### Compute systematic error on the cross-correlation #################
     def compute_xi_psf_sys_term(self, theta_a, theta_b, term, p_or_m="p"):
         """
