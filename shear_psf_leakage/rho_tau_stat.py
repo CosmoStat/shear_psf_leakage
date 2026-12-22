@@ -2073,6 +2073,24 @@ class TauStat:
 
         return fig, ax
 
+# Global variables useful for the PSFErrorFit class
+
+RHO_INDEX = np.array([
+    [0, 2, 5, 7, 12],
+    [2, 1, 4, 8, 11],
+    [5, 4, 3, 13, 14],
+    [7, 8, 13, 6, 10],
+    [12, 11, 14, 10, 9],
+])
+TAU_INDEX = np.array([0, 2, 5, 6, 7])
+PARAMS = ["alpha", "beta", "eta", "alpha_4", "beta_4"]
+BOUNDS = {
+    "alpha": (-2.0, 2.0),
+    "beta": (-10.0, 10.0),
+    "eta": (-20.0, 20.0),
+    "alpha_4": (-20.0, 20.0),
+    "beta_4": (-20.0, 20.0),
+}
 
 class PSFErrorFit:
     """
@@ -2099,17 +2117,19 @@ class PSFErrorFit:
         )
         self.cov_rho = None
         self.cov_tau = None
-        self.init_log_prior()
 
         self.use_eta = use_eta
         self.use_fourth_moment = use_fourth_moment
 
-        def log_likelihood(theta, y, inv_cov):
-            y_model = self.model(theta, self.use_eta, self.use_fourth_moment)
-            d = y_model - y
-            return -0.5 * d.T @ inv_cov @ d
+        active = [0, 1] + [2] * self.use_eta + [3, 4] * self.use_fourth_moment
+        self.params = [PARAMS[i] for i in active]
+        self._tau_ids = [TAU_INDEX[i] for i in active]
+        self._idx = RHO_INDEX[np.ix_(active, active)]
+        self._rho_ids = np.unique(self._idx)
+        self._pos = np.searchsorted(self._rho_ids, self._idx)
+        self.init_log_prior()
 
-        self.log_likelihood = log_likelihood
+        
         self.data_directory = data_directory
 
         self.rho_stat_handler.catalogs._output = (
@@ -2173,45 +2193,22 @@ class PSFErrorFit:
         filename : str
             Name of the file containing the covariance matrix.
         """
+        cov = np.load(self.data_directory + "/" + filename)
         if cov_type == "rho":
-            self.cov_rho = np.load(self.data_directory + "/" + filename)
-            # Reshape the covariance if needed
-            nbins = self.rho_stat_handler.rho_stats["theta"].shape[0]
-            # Check shape
-            if self.use_eta and self.use_fourth_moment:
-                target_shape = 15 * nbins
-            elif self.use_eta and (not self.use_fourth_moment):
-                target_shape = 6 * nbins
-            elif (not self.use_eta) and self.use_fourth_moment:
-                target_shape = 10 * nbins
-            else:
-                target_shape = 3 * nbins
-            assert self.cov_rho.shape[0] == target_shape, (
-                "The shape of the covariance matrix is not correct."
-            )
+            nbins = len(self.rho_stat_handler.rho_stats["theta"])
+            assert len(cov) == len(self._rho_ids) * nbins, "Wrong rho covariance shape."
+            self.cov_rho = cov
         else:
-            self.cov_tau = np.load(self.data_directory + "/" + filename)
-            nbins = self.tau_stat_handler.tau_stats["theta"].shape[0]
-            if not self.use_eta:
-                self.cov_tau = self.cov_tau[: 2 * nbins, : 2 * nbins]
-            # Check shape
-            target_shape = 3 * nbins if self.use_eta else 2 * nbins
-            assert self.cov_tau.shape[0] == target_shape, (
-                "The shape of the covariance matrix is not correct."
-            )
+            nbins = len(self.tau_stat_handler.tau_stats["theta"])
+            
+            file_ids = TAU_INDEX[: len(cov) // nbins]
+            keep = np.flatnonzero(np.repeat(np.isin(file_ids, self._tau_ids), nbins))
+            assert len(keep) == len(self.params) * nbins, "Wrong tau covariance shape."
+            self.cov_tau = cov[np.ix_(keep, keep)]
 
     def init_log_prior(
         self,
-        low_alpha=-2.0,
-        high_alpha=2.0,
-        low_beta=-10.0,
-        high_beta=10.0,
-        low_eta=-20.0,
-        high_eta=20.0,
-        low_alpha_4=-20.0,
-        high_alpha_4=20.0,
-        low_beta_4=-20.0,
-        high_beta_4=20.0,
+        **bounds
     ):
         """
         init_log_prior
@@ -2221,35 +2218,8 @@ class PSFErrorFit:
 
         Parameters
         ----------
-        low_alpha : float
-            Lower bound on alpha prior (Default: -2.0).
-
-        high_alpha : float
-            Upper bound on alpha prior (Default: 2.0).
-
-        low_beta : float
-            Lower bound on beta prior (Default: -10.0).
-
-        high_beta : float
-            Upper bound on beta prior (Default: 10.0).
-
-        low_eta : float
-            Lower bound on eta prior (Default: -20.0).
-
-        high_eta : float
-            Upper bound on eta prior (Default: 20.0).
-
-        low_alpha_4 : float
-            Lower bound on alpha_4 prior (Default: -20.0).
-
-        high_alpha_4 : float
-            Upper bound on alpha_4 prior (Default: 20.0).
-
-        low_beta_4 : float
-            Lower bound on beta_4 prior (Default: -20.0).
-
-        high_beta_4 : float
-            Upper bound on beta_4 prior (Default: 20.0).
+        bounds : dict
+            A dictionary containing the bounds for each parameter. The keys should be the parameter names and the values should be a tuple of the form (low, high). If a parameter is not specified, the default bounds will be used.
 
         Returns
         -------
@@ -2257,153 +2227,142 @@ class PSFErrorFit:
             Store in the attribute `log_prior` of the class a function that returns the value of the log_prior
             given a set of parameters theta.
         """
+        bounds = {**BOUNDS, **bounds}
+        self.low, self.high = np.array([
+            bounds[i] for i in self.params 
+        ]).T
 
-        def log_prior(theta):
-            alpha, beta, eta, alpha_4, beta_4 = theta
-            if (
-                low_alpha <= alpha <= high_alpha
-                and low_beta <= beta <= high_beta
-                and low_eta <= eta <= high_eta
-                and low_alpha_4 <= alpha_4 <= high_alpha_4
-                and low_beta_4 <= beta_4 <= high_beta_4
-            ):
-                return 0.0
-            return -np.inf
-
-        self.log_prior = log_prior
-
-    def model(self, theta, use_eta, use_fourth_moment):
+    ################# Methods building the model #################
+    def _rho(self, p_or_m="p"):
+            """
+            _rho
+    
+            Return the relevant rho statistics data stored in the RhoStat class given the sampled parameters.
+    
+            Returns
+            -------
+            np.array
+                Rho statistics data.
+            """
+            stats = self.rho_stat_handler.rho_stats
+            return np.array([stats[f"rho_{i}_{p_or_m}"] for i in self._rho_ids])
+        
+    def build_rho_matrix(self, rho=None):
         """
-        model
-
-        Implements the systematic error. It outputs the tau+ statistics given the rho statistics and a set of parameters theta.
+        Build a matrix of rho statistics to get the tau statistics when multiplying with the parameters.
 
         Parameters
         ----------
-
-        theta : tuple
-            Parameters (alpha, beta, eta) of the model.
+        rho : np.array
+            Rho statistics data. If None, use the data stored in the RhoStat class.
 
         Returns
         -------
         np.array
-            A flattened array containing the tau+ statistics.
+            Matrix of rho statistics.
         """
-        alpha, beta, eta, alpha_4, beta_4 = theta
+        rho = self._rho() if rho is None else rho
+        return rho[self._pos].transpose(0, 2, 1).reshape(-1, len(self.params))
 
-        rhos = self.rho_stat_handler.rho_stats
-        if (not use_eta) and (not use_fourth_moment):
-            tau_0_p = alpha * rhos["rho_0_p"] + beta * rhos["rho_2_p"]
-            tau_2_p = alpha * rhos["rho_2_p"] + beta * rhos["rho_1_p"]
-        elif (use_eta) and (not use_fourth_moment):
-            tau_0_p = (
-                alpha * rhos["rho_0_p"] + beta * rhos["rho_2_p"] + eta * rhos["rho_5_p"]
-            )
-            tau_2_p = (
-                alpha * rhos["rho_2_p"] + beta * rhos["rho_1_p"] + eta * rhos["rho_4_p"]
-            )
-            tau_5_p = (
-                alpha * rhos["rho_5_p"] + beta * rhos["rho_4_p"] + eta * rhos["rho_3_p"]
-            )
-        elif (not use_eta) and (use_fourth_moment):
-            tau_0_p = (
-                alpha * rhos["rho_0_p"]
-                + beta * rhos["rho_2_p"]
-                + alpha_4 * rhos["rho_7_p"]
-                + beta_4 * rhos["rho_12_p"]
-            )
-            tau_2_p = (
-                alpha * rhos["rho_2_p"]
-                + beta * rhos["rho_1_p"]
-                + alpha_4 * rhos["rho_8_p"]
-                + beta_4 * rhos["rho_11_p"]
-            )
-            tau_6_p = (
-                alpha * rhos["rho_7_p"]
-                + beta * rhos["rho_8_p"]
-                + alpha_4 * rhos["rho_6_p"]
-                + beta_4 * rhos["rho_10_p"]
-            )
-            tau_7_p = (
-                alpha * rhos["rho_12_p"]
-                + beta * rhos["rho_11_p"]
-                + alpha_4 * rhos["rho_10_p"]
-                + beta_4 * rhos["rho_9_p"]
-            )
-        elif (use_eta) and (use_fourth_moment):
-            tau_0_p = (
-                alpha * rhos["rho_0_p"]
-                + beta * rhos["rho_2_p"]
-                + eta * rhos["rho_5_p"]
-                + alpha_4 * rhos["rho_7_p"]
-                + beta_4 * rhos["rho_12_p"]
-            )
-            tau_2_p = (
-                alpha * rhos["rho_2_p"]
-                + beta * rhos["rho_1_p"]
-                + eta * rhos["rho_4_p"]
-                + alpha_4 * rhos["rho_8_p"]
-                + beta_4 * rhos["rho_11_p"]
-            )
-            tau_5_p = (
-                alpha * rhos["rho_5_p"]
-                + beta * rhos["rho_4_p"]
-                + eta * rhos["rho_3_p"]
-                + alpha_4 * rhos["rho_13_p"]
-                + beta_4 * rhos["rho_14_p"]
-            )
-            tau_6_p = (
-                alpha * rhos["rho_7_p"]
-                + beta * rhos["rho_8_p"]
-                + eta * rhos["rho_13_p"]
-                + alpha_4 * rhos["rho_6_p"]
-                + beta_4 * rhos["rho_10_p"]
-            )
-            tau_7_p = (
-                alpha * rhos["rho_12_p"]
-                + beta * rhos["rho_11_p"]
-                + eta * rhos["rho_14_p"]
-                + alpha_4 * rhos["rho_10_p"]
-                + beta_4 * rhos["rho_9_p"]
-            )
-
-        model_output = [tau_0_p, tau_2_p]
-
-        if use_eta:
-            model_output += [tau_5_p]
-        if use_fourth_moment:
-            model_output += [tau_6_p, tau_7_p]
-
-        model_output = np.array(model_output)
-
-        return model_output.flatten()
-
-    def log_probability(self, theta, y, inv_cov):
+    def _tau(self):
         """
-        log_probability
+        _tau
 
-        Computes the log probability given a set of parameters, input, output and the inverse of the covariance matrix
+        Return the relevant tau statistics data stored in the TauStat class given the sampled parameters.
+
+        Returns
+        -------
+        np.array
+            Tau statistics data.
+        """
+        stats = self.tau_stat_handler.tau_stats
+        return np.array([stats[f"tau_{i}_p"] for i in self._tau_ids])
+    
+    def build_tau_vec(self, tau=None):
+        """
+        Build a vector of tau statistics to get the least squares parameters.
 
         Parameters
         ----------
-        theta : tuple
-            Parameters (alpha, beta, eta) of the model.
+        tau : np.array
+            Tau statistics data. If None, use the data stored in the TauStat class.
 
-        y : np.array
-            Output data containing the tau statistics to be fitted.
-
-        inv_cov : np.array
-            Inverse of the covariane matrix.
+        Returns
+        -------
+        np.array
+            Vector of tau statistics.
         """
-        lp = self.log_prior(theta)
-        if not np.isfinite(lp):
-            return -np.inf
-        log_posterior = lp + self.log_likelihood(theta, y, inv_cov)
-        return log_posterior
+        tau = self._tau() if tau is None else tau
+        return tau.ravel()
 
+    def model(self, theta):
+        """
+        Model
+
+        Return the model of the tau statistics given the parameters.
+
+        Parameters
+        ----------
+        theta : np.array
+            Parameters of the PSF error model.
+
+        Returns
+        -------
+        np.array
+            Model of the tau statistics.
+        """
+        rho_matrix = self.build_rho_matrix()
+        return rho_matrix @ theta
+
+    def _inv_cov(self, npatch=200, apply_debias=False):
+        """
+        Computes the inverse of the covariance matrix. If apply_debias is True, applies a Hartlap debiasing factor to the inverse of the covariance matrix.
+
+        Parameters
+        ----------
+        npatch : int
+            The number of patches used to compute the covariance matrix. (Default: 200)
+
+        apply_debias : bool
+            If True, applies a Hartlap debiasing factor to the inverse of the covariance matrix. (Default: False)
+
+        Returns
+        -------
+        np.array
+            The inverse of the covariance matrix.
+        """
+        assert self.cov_tau is not None, "Covariance matrix not loaded. Please load it before calling this method."
+        inv_cov = np.linalg.inv(self.cov_tau)
+        if apply_debias:
+            debias_factor = (npatch - self.cov_tau.shape[0] - 2) / (npatch - 1)
+            inv_cov *= debias_factor
+        return inv_cov
+
+    @staticmethod
+    def _solve(X, y, inv_cov):
+        """
+        Solves the linear least-square problem.
+
+        Parameters
+        ----------
+        X : np.array
+            The design matrix.
+        y : np.array
+            The output data.
+        inv_cov : np.array
+            The inverse of the covariance matrix.
+
+        Returns
+        -------
+        np.array
+            Parameters that minimize the chi-squared function.
+        """
+        return np.linalg.solve(X.T @ inv_cov @ X, X.T @ inv_cov @ y)
+
+    ################# MCMC sampling methods #################
     def run_chain(
         self,
-        init=np.array([0.0, 0.0, 0.0, 0.0, 0.0]),
+        init=None,
         nwalkers=124,
         nsamples=10000,
         discard=300,
@@ -2422,7 +2381,7 @@ class PSFErrorFit:
         Parameters
         ----------
         init : np.array
-            Initial value of the parameters. An additional random noise will be added. (Default: [0,0,0])
+            Initial value of the parameters. An additional random noise will be added. (Default is None, which will initialise to zero all parameters considered)
 
         nwalkers : int
             Number of walkers used in the Ensemble Sampler (See emcee documentation). (Default: 124)
@@ -2457,177 +2416,145 @@ class PSFErrorFit:
         np.array:
             Error bars at the 68% confidence level.
         """
-        if (not self.use_eta) and (not self.use_fourth_moment):
-            ndim = 2
-            dim_to_use = [0, 1]
-        elif (not self.use_eta) and (self.use_fourth_moment):
-            ndim = 4
-            dim_to_use = [0, 1, 3, 4]
-        elif (self.use_eta) and (not self.use_fourth_moment):
-            ndim = 3
-            dim_to_use = [0, 1, 2]
-        elif (self.use_eta) and (self.use_fourth_moment):
-            ndim = 5
-            dim_to_use = [0, 1, 2, 3, 4]
-        assert self.rho_stat_handler.rho_stats is not None, (
-            "Please load rho statistics data."
-        )  # Check if data was loaded
-        assert self.tau_stat_handler.tau_stats is not None, (
-            "Please load tau statistics data."
-        )
-        # assert (np.all(self.rho_stat_handler.rho_stats["theta"] == self.tau_stat_handler.tau_stats["theta"])), ("The rho and tau statistics have not the same angular scales. Check that they come from the same catalog with the same treecorr config.")
-        # Check that the abssiss are the same
+        X, y = self.build_rho_matrix(), self.build_tau_vec()
+        inv_cov = self._inv_cov(npatch, apply_debias)
+        ndim = len(self.params)
 
-        assert self.cov_tau is not None, "Please load a covariance matrix"
+        # Define the log-probability. Flat log_prior using the defined bounds.
+        def log_prob(theta):
+            if np.any((theta < self.low) | (theta > self.high)):
+                return -np.inf
+            d = y - X @ theta
+            return -0.5 * d @ inv_cov @ d
 
-        if (not self.use_eta) and (not self.use_fourth_moment):
-            assert (
-                self.cov_tau.shape[0]
-                == 2 * self.rho_stat_handler.rho_stats["theta"].shape[0]
-            ), (
-                f"The covariance matrix does not have the right shape. Shape: {self.cov_tau.shape}"
-            )
-        elif (not self.use_eta) and (self.use_fourth_moment):
-            assert (
-                self.cov_tau.shape[0]
-                == 4 * self.rho_stat_handler.rho_stats["theta"].shape[0]
-            ), (
-                f"The covariance matrix does not have the right shape. Shape: {self.cov_tau.shape}"
-            )
-        elif (self.use_eta) and (not self.use_fourth_moment):
-            assert (
-                self.cov_tau.shape[0]
-                == 3 * self.rho_stat_handler.rho_stats["theta"].shape[0]
-            ), (
-                f"The covariance matrix does not have the right shape. Shape: {self.cov_tau.shape}"
-            )
-        elif (self.use_eta) and (self.use_fourth_moment):
-            assert (
-                self.cov_tau.shape[0]
-                == 5 * self.rho_stat_handler.rho_stats["theta"].shape[0]
-            ), (
-                f"The covariance matrix does not have the right shape. Shape: {self.cov_tau.shape}"
-            )
-
-        inv_cov = np.linalg.inv(self.cov_tau)
-
-        output = [
-            self.tau_stat_handler.tau_stats["tau_0_p"],
-            self.tau_stat_handler.tau_stats["tau_2_p"],
-        ]
-        if self.use_eta:
-            output += [self.tau_stat_handler.tau_stats["tau_5_p"]]
-        if self.use_fourth_moment:
-            output += [
-                self.tau_stat_handler.tau_stats["tau_6_p"],
-                self.tau_stat_handler.tau_stats["tau_7_p"],
-            ]
-
-        output = np.array(output).flatten()
-
-        if apply_debias:
-            inv_cov = (npatch - output.shape[0] - 2) / (npatch - 1) * inv_cov
-
-        init = init + 1e-1 * np.random.randn(nwalkers, 5)
-
-        sampler = emcee.EnsembleSampler(
-            nwalkers, 5, self.log_probability, args=(output, inv_cov)
-        )
-
-        print("Run MCMC analysis...")
-        sampler.run_mcmc(init, nsamples, progress=verbose)
-        print("Done")
-
-        tau = sampler.get_autocorr_time(quiet=True)
+        # Initialise the parameters to zero if init is None.    
+        init = np.zeros(ndim) if init is None else np.asarray(init)
+        p0 = init + 1e-1 * np.random.randn(nwalkers, ndim)
+        sampler = emcee.EnsembleSampler(nwalkers, ndim, log_prob)
+        sampler.run_mcmc(p0, nsamples, progress=verbose)
 
         if verbose:
-            print("Autocorrelation-time:")
-            print(tau)
-
-        labels = [r"$\alpha$", r"$\beta$"]
-        if self.use_eta:
-            labels += [r"$\eta$"]
-        if self.use_fourth_moment:
-            labels += [r"$\alpha_4$", r"$\beta_4$"]
+            print("Autocorrelation time:", sampler.get_autocorr_time(quiet=True))
 
         if savefig is not None:
-            fig, axes = plt.subplots(
-                ndim, figsize=(10, 7), sharex=True
-            )  # Result completely unconstrained. have another look at the covariance matrix
-            samples = sampler.get_chain()
-            for i in range(ndim):
-                ax = axes[i]
-                ax.plot(samples[:, :, i], "k", alpha=0.3)
-                ax.set_xlim(0, len(samples))
-                ax.set_ylabel(labels[i])
-                ax.yaxis.set_label_coords(-0.1, 0.5)
-
-                axes[-1].set_xlabel("step number")
-
-            plt.savefig(self.data_directory + "/" + savefig)
+            chain = sampler.get_chain()
+            fig, axes = plt.subplots(ndim, figsize=(10, 7), sharex=True)
+            for i, ax in enumerate(axes):
+                ax.plot(chain[:, :, i], "k", alpha=0.3)
+                ax.set_ylabel(self.params[i])
+            axes[-1].set_xlabel("step number")
+            fig.savefig(self.data_directory + "/" + savefig)
+            plt.close(fig)
 
         flat_samples = sampler.get_chain(discard=discard, thin=thin, flat=True)
-        mcmc_result, q = self.get_mcmc_from_samples(flat_samples)
-
-        # mcmc_result = np.percentile(flat_samples, [16, 50, 84], axis=0)
-        # q = np.diff(mcmc_result, axis=0)
+        result, q = self.get_mcmc_from_samples(flat_samples)
         if verbose:
-            print(f"Number of samples: {flat_samples.shape[0]}\n")
+            for i, name in enumerate(self.params):
+                print(f"{name} = {result[1, i]:.4f} +{q[1, i]:.4f} -{q[0, i]:.4f}")
+            print("Chi square:", self.eval_chi_square(result[1], npatch, apply_debias))
+        return flat_samples, result, q
+    
+    ################## Least Squares methods #################
+    def get_least_squares_params(self, npatch=200, apply_debias=False):
+        """
+        Compute the least square optimum of the residuals for the mean value measured by TreeCorr.
+
+        Parameters
+        ----------
+        npatch : int
+            The number of patches used to compute the covariance. (Default: 200)
+        apply_debias : bool
+            If True, apply some debiasing of the inverse of the covariance matrix. (Default: False)
+
+        Returns
+        -------
+        np.array
+            Parameters realising the optimum.
+        """
+        return self._solve(self.build_rho_matrix(), self.build_tau_vec(),
+                       self._inv_cov(npatch, apply_debias))
+
+    def get_least_squares_params_samples(
+        self, npatch, apply_debias=False, n_samples=10000, verbose=True
+    ):
+        """
+        Computes the least square optimum of the residuals by sampling rho and tau statistics from their covariance.
+
+        Parameters
+        ----------
+        npatch : int
+            The number of patches used to compute the covariance.
+        apply_debias : bool
+            If True, apply some debiasing of the inverse of the covariance matrix. (Default: False)
+        nsamples : int
+            The number of samples to draw from the covariance matrix.
+        verbose : bool
+            If True, prints several informations.
+
+        Returns
+        -------
+        np.array
+            Samples obtained from the Least-Squares analysis
+        np.array
+            Best-fit values of the parameters
+        np.array
+            Error bars at the 68% confidence level.
+        """
+        assert self.cov_tau is not None, (
+            "Please load a covariance matrix for the tau statistics."
+        )
+        assert self.cov_rho is not None, (
+            "Please load a covariance matrix for the rho statistics."
+        )
+        rho_draws = np.random.multivariate_normal(self._rho().ravel(), self.cov_rho, n_samples)
+        tau_draws = np.random.multivariate_normal(self.build_tau_vec(), self.cov_tau, n_samples)
+        inv_cov = self._inv_cov(npatch, apply_debias)
+        samples = np.array([
+            self._solve(self.build_rho_matrix(r.reshape(len(self._rho_ids), -1)), t, inv_cov)
+            for r, t in zip(rho_draws, tau_draws)
+        ])
+        result, q = self.get_mcmc_from_samples(samples)
+
+        if verbose:
+            labels = [r"$\alpha$", r"$\beta$"]
+            if self.use_eta:
+                labels += [r"$\eta$"]
+            if self.use_fourth_moment:
+                labels += [r"$\alpha_4$", r"$\beta_4$"]
+            print(f"Number of samples: {samples.shape[0]}\n")
 
             print("Parameters constraints")
             print("----------------------")
-            for i, param in enumerate(dim_to_use):
+            for i in range(2 + self.use_eta + 2 * self.use_fourth_moment):
                 print(
                     "Parameter: "
-                    + labels[param]
-                    + f"={mcmc_result[1, param]:.4f}^+{q[0, param]:.4f}_{q[1, param]:.4f}"
+                    + labels[i]
+                    + f"={result[1, i]:.4f}^+{q[0, i]:.4f}_{q[1, i]:.4f}"
                 )
 
             print(
-                f"Max log_likelihood: {self.log_likelihood(mcmc_result[1, :], output, inv_cov)}"
+                f"Chi square: {self.eval_chi_square(result[1, :], npatch=npatch, apply_debias=apply_debias)}"
             )
+        return samples, result, q
 
-        flat_samples = flat_samples[:, dim_to_use]
-        mcmc_result = mcmc_result[:, dim_to_use]
-        q = q[:, dim_to_use]
-
-        return flat_samples, mcmc_result, q
-
+    ################### Save and Load methods of the samples #################
     def get_sample_path(self, catalog_id):
-        """Get Sample Path.
-
-        Return file path of MCMC sample.
-
-        Parameters
-        ----------
-        catalog_id : str
-            ID of the catalog used for this run
-
-        Returns
-        -------
-        str
-            file path
-        """
-        file_path = f"{self.rho_stat_handler.catalogs._output}/samples_{catalog_id}.npy"
-        return file_path
-
-    def get_params_path(self, catalog_id):
-        """Get Params Path.
-
-        Return file path of parameters.
-
-        Parameters
-        ----------
-        catalog_id : str
-            ID of the catalog used for this run
-
-        Returns
-        -------
-        str
-            file path
-        """
-        file_path = f"{self.rho_stat_handler.catalogs._output}/params_{catalog_id}.npy"
-        return file_path
+            """Get Sample Path.
+    
+            Return file path of MCMC sample.
+    
+            Parameters
+            ----------
+            catalog_id : str
+                ID of the catalog used for this run
+    
+            Returns
+            -------
+            str
+                file path
+            """
+            file_path = f"{self.rho_stat_handler.catalogs._output}/samples_{catalog_id}.npy"
+            return file_path
 
     def save_samples(self, flat_samples, catalog_id):
         """Save Samples.
@@ -2651,6 +2578,9 @@ class PSFErrorFit:
 
         Parameters
         ----------
+        catalog_id : str
+            ID of the catalog used for this run
+
         Returns
         -------
         np.array
@@ -2686,396 +2616,6 @@ class PSFErrorFit:
 
         return mcmc_result, q
 
-    def build_rho_matrix(self, rho=None):
-        """
-        Build a matrix of rho statistics to get the tau statistics when multiplying with the parameters.
-
-        Parameters
-        ----------
-        rho : np.array
-            Rho statistics data. If None, use the data stored in the RhoStat class.
-
-        Returns
-        -------
-        np.array
-            Matrix of rho statistics.
-        """
-        n_thetas = len(self.rho_stat_handler.rho_stats["theta"])  # number of bins
-        if (self.use_eta) and (not self.use_fourth_moment):
-            rho_matrix = np.zeros((3 * n_thetas, 3))
-        elif (self.use_eta) and (self.use_fourth_moment):
-            rho_matrix = np.zeros((5 * n_thetas, 5))
-        elif (not self.use_eta) and (self.use_fourth_moment):
-            rho_matrix = np.zeros((4 * n_thetas, 4))
-        elif (not self.use_eta) and (not self.use_fourth_moment):
-            rho_matrix = np.zeros((2 * n_thetas, 2))
-        if rho is None:
-            rho_stats = self.rho_stat_handler.rho_stats
-            for i in range(n_thetas):
-                if self.use_eta:
-                    rho_matrix[i] = [
-                        rho_stats["rho_0_p"][i],
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_5_p"][i],
-                    ]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_1_p"][i],
-                        rho_stats["rho_4_p"][i],
-                    ]
-                    rho_matrix[i + 2 * n_thetas] = [
-                        rho_stats["rho_5_p"][i],
-                        rho_stats["rho_4_p"][i],
-                        rho_stats["rho_3_p"][i],
-                    ]
-                else:
-                    rho_matrix[i] = [rho_stats["rho_0_p"][i], rho_stats["rho_2_p"][i]]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_1_p"][i],
-                    ]
-                if (self.use_eta) and (not self.use_fourth_moment):
-                    rho_matrix[i] = [
-                        rho_stats["rho_0_p"][i],
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_5_p"][i],
-                    ]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_1_p"][i],
-                        rho_stats["rho_4_p"][i],
-                    ]
-                    rho_matrix[i + 2 * n_thetas] = [
-                        rho_stats["rho_5_p"][i],
-                        rho_stats["rho_4_p"][i],
-                        rho_stats["rho_3_p"][i],
-                    ]
-                elif (self.use_eta) and (self.use_fourth_moment):
-                    rho_matrix[i] = [
-                        rho_stats["rho_0_p"][i],
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_5_p"][i],
-                        rho_stats["rho_7_p"][i],
-                        rho_stats["rho_12_p"][i],
-                    ]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_1_p"][i],
-                        rho_stats["rho_4_p"][i],
-                        rho_stats["rho_8_p"][i],
-                        rho_stats["rho_11_p"][i],
-                    ]
-                    rho_matrix[i + 2 * n_thetas] = [
-                        rho_stats["rho_5_p"][i],
-                        rho_stats["rho_4_p"][i],
-                        rho_stats["rho_3_p"][i],
-                        rho_stats["rho_13_p"][i],
-                        rho_stats["rho_14_p"][i],
-                    ]
-                    rho_matrix[i + 3 * n_thetas] = [
-                        rho_stats["rho_7_p"][i],
-                        rho_stats["rho_8_p"][i],
-                        rho_stats["rho_13_p"][i],
-                        rho_stats["rho_6_p"][i],
-                        rho_stats["rho_10_p"][i],
-                    ]
-                    rho_matrix[i + 4 * n_thetas] = [
-                        rho_stats["rho_12_p"][i],
-                        rho_stats["rho_11_p"][i],
-                        rho_stats["rho_14_p"][i],
-                        rho_stats["rho_10_p"][i],
-                        rho_stats["rho_9_p"][i],
-                    ]
-                elif (not self.use_eta) and (self.use_fourth_moment):
-                    rho_matrix[i] = [
-                        rho_stats["rho_0_p"][i],
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_7_p"][i],
-                        rho_stats["rho_12_p"][i],
-                    ]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_1_p"][i],
-                        rho_stats["rho_8_p"][i],
-                        rho_stats["rho_11_p"][i],
-                    ]
-                    rho_matrix[i + 2 * n_thetas] = [
-                        rho_stats["rho_7_p"][i],
-                        rho_stats["rho_8_p"][i],
-                        rho_stats["rho_6_p"][i],
-                        rho_stats["rho_10_p"][i],
-                    ]
-                    rho_matrix[i + 3 * n_thetas] = [
-                        rho_stats["rho_12_p"][i],
-                        rho_stats["rho_11_p"][i],
-                        rho_stats["rho_10_p"][i],
-                        rho_stats["rho_9_p"][i],
-                    ]
-                elif (not self.use_eta) and (not self.use_fourth_moment):
-                    rho_matrix[i] = [rho_stats["rho_0_p"][i], rho_stats["rho_2_p"][i]]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats["rho_2_p"][i],
-                        rho_stats["rho_1_p"][i],
-                    ]
-        else:
-            rho_stats = rho
-            for i in range(n_thetas):
-                if (self.use_eta) and (not self.use_fourth_moment):
-                    rho_matrix[i] = [rho_stats[0, i], rho_stats[2, i], rho_stats[5, i]]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats[2, i],
-                        rho_stats[1, i],
-                        rho_stats[4, i],
-                    ]
-                    rho_matrix[i + 2 * n_thetas] = [
-                        rho_stats[5, i],
-                        rho_stats[4, i],
-                        rho_stats[3, i],
-                    ]
-                elif (self.use_eta) and (self.use_fourth_moment):
-                    rho_matrix[i] = [
-                        rho_stats[0, i],
-                        rho_stats[2, i],
-                        rho_stats[5, i],
-                        rho_stats[7, i],
-                        rho_stats[12, i],
-                    ]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats[2, i],
-                        rho_stats[1, i],
-                        rho_stats[4, i],
-                        rho_stats[8, i],
-                        rho_stats[11, i],
-                    ]
-                    rho_matrix[i + 2 * n_thetas] = [
-                        rho_stats[5, i],
-                        rho_stats[4, i],
-                        rho_stats[3, i],
-                        rho_stats[13, i],
-                        rho_stats[14, i],
-                    ]
-                    rho_matrix[i + 3 * n_thetas] = [
-                        rho_stats[7, i],
-                        rho_stats[8, i],
-                        rho_stats[13, i],
-                        rho_stats[6, i],
-                        rho_stats[10, i],
-                    ]
-                    rho_matrix[i + 4 * n_thetas] = [
-                        rho_stats[12, i],
-                        rho_stats[11, i],
-                        rho_stats[14, i],
-                        rho_stats[10, i],
-                        rho_stats[9, i],
-                    ]
-                elif (not self.use_eta) and (self.use_fourth_moment):
-                    rho_matrix[i] = [
-                        rho_stats[0, i],
-                        rho_stats[2, i],
-                        rho_stats[4, i],
-                        rho_stats[9, i],
-                    ]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats[2, i],
-                        rho_stats[1, i],
-                        rho_stats[5, i],
-                        rho_stats[8, i],
-                    ]
-                    rho_matrix[i + 2 * n_thetas] = [
-                        rho_stats[4, i],
-                        rho_stats[5, i],
-                        rho_stats[3, i],
-                        rho_stats[7, i],
-                    ]
-                    rho_matrix[i + 3 * n_thetas] = [
-                        rho_stats[9, i],
-                        rho_stats[8, i],
-                        rho_stats[7, i],
-                        rho_stats[6, i],
-                    ]
-                elif (not self.use_eta) and (not self.use_fourth_moment):
-                    rho_matrix[i] = [rho_stats[0, i], rho_stats[2, i]]
-                    rho_matrix[i + n_thetas] = [
-                        rho_stats[2, i],
-                        rho_stats[1, i],
-                    ]
-        return rho_matrix
-
-    def build_tau_vec(self, tau=None):
-        """
-        Build a vector of tau statistics to get the least squares parameters.
-
-        Parameters
-        ----------
-        tau : np.array
-            Tau statistics data. If None, use the data stored in the TauStat class.
-
-        Returns
-        -------
-        np.array
-            Vector of tau statistics.
-        """
-        if tau is None:
-            tau_stats = self.tau_stat_handler.tau_stats
-            tau_vec = [tau_stats["tau_0_p"], tau_stats["tau_2_p"]]
-            if self.use_eta:
-                tau_vec += [tau_stats["tau_5_p"]]
-            if self.use_fourth_moment:
-                tau_vec += [tau_stats["tau_6_p"], tau_stats["tau_7_p"]]
-            tau_vec = np.array(tau_vec).flatten()
-        else:
-            tau_vec = tau.flatten()
-        return tau_vec
-
-    def get_least_squares_params(self, npatch=200, apply_debias=False):
-        """
-        Compute the least square optimum of the residuals for the mean value measured by TreeCorr.
-
-        Parameters
-        ----------
-        npatch : int
-            The number of patches used to compute the covariance. (Default: 200)
-        apply_debias : bool
-            If True, apply some debiasing of the inverse of the covariance matrix. (Default: False)
-
-        Returns
-        -------
-        np.array
-            Parameters realising the optimum.
-        """
-        rho_matrix = self.build_rho_matrix()
-        tau_vec = self.build_tau_vec()
-        assert self.cov_tau is not None, (
-            "Please load a covariance matrix for the tau statistics."
-        )
-        inv_cov = np.linalg.inv(self.cov_tau)
-        if apply_debias:
-            inv_cov = (npatch - tau_vec.shape[0] - 2) / (npatch - 1) * inv_cov
-        return (
-            np.linalg.inv(rho_matrix.T @ inv_cov @ rho_matrix)
-            @ rho_matrix.T
-            @ inv_cov
-            @ tau_vec
-        )
-
-    def get_least_squares_params_samples(
-        self, npatch, apply_debias=False, n_samples=10000, verbose=True
-    ):
-        """
-        Computes the least square optimum of the residuals by sampling rho and tau statistics from their covariance.
-
-        Parameters
-        ----------
-        npatch : int
-            The number of patches used to compute the covariance.
-        apply_debias : bool
-            If True, apply some debiasing of the inverse of the covariance matrix. (Default: False)
-        nsamples : int
-            The number of samples to draw from the covariance matrix.
-        verbose : bool
-            If True, prints several informations.
-
-        Returns
-        -------
-        np.array
-            Samples obtained from the Least-Squares analysis
-        np.array
-            Best-fit values of the parameters
-        np.array
-            Error bars at the 68% confidence level.
-        """
-        assert self.cov_tau is not None, (
-            "Please load a covariance matrix for the tau statistics."
-        )
-        assert self.cov_rho is not None, (
-            "Please load a covariance matrix for the rho statistics."
-        )
-        rho_stats = self.rho_stat_handler.rho_stats
-        rho_mean = [rho_stats["rho_0_p"], rho_stats["rho_1_p"], rho_stats["rho_2_p"]]
-        if self.use_eta:
-            rho_mean += [
-                rho_stats["rho_3_p"],
-                rho_stats["rho_4_p"],
-                rho_stats["rho_5_p"],
-            ]
-        if self.use_fourth_moment:
-            rho_mean += [
-                rho_stats["rho_6_p"],
-                rho_stats["rho_7_p"],
-                rho_stats["rho_8_p"],
-                rho_stats["rho_9_p"],
-                rho_stats["rho_10_p"],
-                rho_stats["rho_11_p"],
-                rho_stats["rho_12_p"],
-            ]
-        if self.use_eta and self.use_fourth_moment:
-            rho_mean += [rho_stats["rho_13_p"], rho_stats["rho_14_p"]]
-        rho_mean = np.array(rho_mean).flatten()
-        tau_stats = self.tau_stat_handler.tau_stats
-        tau_mean = [tau_stats["tau_0_p"], tau_stats["tau_2_p"]]
-        if self.use_eta:
-            tau_mean += [tau_stats["tau_5_p"]]
-        if self.use_fourth_moment:
-            tau_mean += [tau_stats["tau_6_p"], tau_stats["tau_7_p"]]
-        tau_mean = np.array(tau_mean).flatten()
-
-        for i in tqdm(range(n_samples)):
-            rho = np.random.multivariate_normal(rho_mean, self.cov_rho)
-            if self.use_eta and not self.use_fourth_moment:
-                rho = rho.reshape((6, -1))
-            elif not self.use_eta and self.use_fourth_moment:
-                rho = rho.reshape((10, -1))
-            elif self.use_eta and self.use_fourth_moment:
-                rho = rho.reshape((15, -1))
-            else:
-                rho = rho.reshape((3, -1))
-            rho_matrix = self.build_rho_matrix(rho)
-            tau = np.random.multivariate_normal(tau_mean, self.cov_tau)
-            tau_vec = self.build_tau_vec(tau)
-            inv_cov = np.linalg.inv(self.cov_tau)
-            if apply_debias:
-                inv_cov = (npatch - tau_vec.shape[0] - 2) / (npatch - 1) * inv_cov
-            if i == 0:
-                samples = (
-                    np.linalg.inv(rho_matrix.T @ inv_cov @ rho_matrix)
-                    @ rho_matrix.T
-                    @ inv_cov
-                    @ tau_vec
-                )
-            else:
-                samples = np.vstack(
-                    (
-                        samples,
-                        np.linalg.inv(rho_matrix.T @ inv_cov @ rho_matrix)
-                        @ rho_matrix.T
-                        @ inv_cov
-                        @ tau_vec,
-                    )
-                )
-        result, q = self.get_mcmc_from_samples(samples)
-
-        if verbose:
-            labels = [r"$\alpha$", r"$\beta$"]
-            if self.use_eta:
-                labels += [r"$\eta$"]
-            if self.use_fourth_moment:
-                labels += [r"$\alpha_4$", r"$\beta_4$"]
-            print(f"Number of samples: {samples.shape[0]}\n")
-
-            print("Parameters constraints")
-            print("----------------------")
-            for i in range(2 + self.use_eta + 2 * self.use_fourth_moment):
-                print(
-                    "Parameter: "
-                    + labels[i]
-                    + f"={result[1, i]:.4f}^+{q[0, i]:.4f}_{q[1, i]:.4f}"
-                )
-
-            print(
-                f"Chi square: {self.eval_chi_square(result[1, :], npatch=npatch, apply_debias=apply_debias)}"
-            )
-        return samples, result, q
-
     def eval_chi_square(self, theta, npatch=200, apply_debias=False):
         """
         Compute the chi square of the fit.
@@ -3083,7 +2623,7 @@ class PSFErrorFit:
         Parameters
         ----------
         theta : tuple
-            Parameters (alpha, beta, eta) of the model.
+            Parameters of the PSF error model.
         npatch : int
             The number of patches used to compute the covariance.
         apply_debias : bool
@@ -3094,15 +2634,8 @@ class PSFErrorFit:
         float
             The value of the chi square.
         """
-        rho_matrix = self.build_rho_matrix()
-        tau_vec = self.build_tau_vec()
-        assert self.cov_tau is not None, (
-            "Please load a covariance matrix for the tau statistics."
-        )
-        inv_cov = np.linalg.inv(self.cov_tau)
-        if apply_debias:
-            inv_cov = (npatch - tau_vec.shape[0] - 2) / (npatch - 1) * inv_cov
-        return (tau_vec - rho_matrix @ theta) @ inv_cov @ (tau_vec - rho_matrix @ theta)
+        d = self.build_tau_vec() - self.model(theta)
+        return d @ self._inv_cov(npatch, apply_debias) @ d
 
     def save_params(self, theta, catalog_id):
         """Save Parameters.
@@ -3118,7 +2651,64 @@ class PSFErrorFit:
 
         """
         np.save(self.get_sample_path(catalog_id), theta)
+    
+    #################### Compute systematic error on the cross-correlation #################
+    def compute_xi_psf_sys_term(self, theta_a, theta_b, term, p_or_m="p"):
+        """
+        Compute Xi Psf Sys Term.
 
+        Compute one term of the systematic error on the cross-correlation given parameters (alpha, beta, eta)
+
+        Parameters
+        ----------
+        theta_a : tuple
+            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo_bin_a.
+
+        theta_b : tuple
+            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo_bin_b.
+
+        term : int
+            term (rho function) number, from 0 to 14
+
+        p_or_m : str
+            If "p", compute the systematic error on the xi+ correlation. If "m", compute the systematic error on the xi- correlation.
+
+        Return
+        ------
+        np.array
+            xi_psf_sys
+        """
+        mask = self._idx == term
+        if not mask.any():
+            return np.zeros_like(self.rho_stat_handler.rho_stats["theta"])
+        rho = self.rho_stat_handler.rho_stats[f"rho_{term}_{p_or_m}"]
+        return (theta_a @ mask @ theta_b) * rho
+
+    def compute_xi_psf_sys(self, theta_a, theta_b=None, p_or_m="p"):
+        """
+        Compute Xi Psf Sys.
+
+        Compute the systematic error on the cross-correlation given parameters (alpha, beta, eta)
+
+        Parameters
+        ----------
+        theta_a : tuple
+            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo bin a.
+
+        theta_b : tuple
+            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo bin b. If None, use tomo_bin_a only
+
+        p_or_m : str
+            If "p", compute the systematic error on the xi+ correlation. If "m", compute the systematic error on the xi- correlation.
+        Return
+        ------
+        np.array
+            xi_psf_sys
+        """
+        theta_b = theta_a if theta_b is None else theta_b
+        return np.einsum("i,ijt,j->t", theta_a, self._rho(p_or_m)[self._pos], theta_b)
+
+    #################### Plotting methods #################
     def plot_tau_stats_w_model(self, theta, filename, color, catalog_id, savefig=None):
         """
         plot_tau_stats_w_model
@@ -3164,10 +2754,10 @@ class PSFErrorFit:
                 + " treecorr config."
             )
 
-        taus = self.model(theta).reshape(3, -1)
+        taus = self.model(theta).reshape(len(self.params), -1)
 
         ylim = [[-4e-5, 4e-5], [-6e-6, 4e-6], [-7e-6, 1e-6]]
-        for i in range(3):
+        for i in range(min(len(taus), ax.shape[1])):
             factor = (
                 np.ones_like(self.tau_stat_handler.tau_stats["theta"])
                 if i == 0
@@ -3274,7 +2864,7 @@ class PSFErrorFit:
             label=r"$\xi^{\rm PSF}_{\rm sys, +}$ " + cat_id,
         )
 
-        for term in range(6):
+        for i, term in enumerate(self._rho_ids):
             xi_psf_sys_term = self.compute_xi_psf_sys_term(theta, theta, term)
             xi_sum += xi_psf_sys_term
             if xi_psf_sys_term[-1] > 0:
@@ -3284,9 +2874,9 @@ class PSFErrorFit:
             plot_fct(
                 ang_scales,
                 np.abs(xi_psf_sys_term),
-                linestyle=ls[term],
+                linestyle=ls[i % len(ls)],
                 linewidth=linewidth,
-                color=color[term],
+                color=color[i % len(color)],
                 label=rf"{label_pre[term]} $\rho_{term}$",
             )
         xi_psf_sys_check = self.compute_xi_psf_sys(theta)
@@ -3303,130 +2893,3 @@ class PSFErrorFit:
         if show:
             plt.show()
         plt.close()
-
-    def _unpack_theta(self, theta):
-        alpha, beta = theta[0], theta[1]
-        idx = 2
-
-        if self.use_eta:
-            eta = theta[idx]
-            idx += 1
-        else:
-            eta = 0.0
-
-        if self.use_fourth_moment:
-            alpha_4, beta_4 = theta[idx], theta[idx + 1]
-        else:
-            alpha_4, beta_4 = 0.0, 0.0
-
-        return alpha, beta, eta, alpha_4, beta_4
-
-    def compute_xi_psf_sys_term(self, theta_a, theta_b, term, p_or_m="p"):
-        """
-        Compute Xi Psf Sys Term.
-
-        Compute one term of the systematic error on the cross-correlation given parameters (alpha, beta, eta)
-
-        Parameters
-        ----------
-        theta_a : tuple
-            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo_bin_a.
-
-        theta_b : tuple
-            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo_bin_b.
-
-        term : int
-            term (rho function) number, from 0 to 14
-
-        p_or_m : str
-            If "p", compute the systematic error on the xi+ correlation. If "m", compute the systematic error on the xi- correlation.
-
-        Return
-        ------
-        np.array
-            xi_psf_sys
-        """
-        alpha_a, beta_a, eta_a, alpha_4_a, beta_4_a = self._unpack_theta(theta_a)
-        alpha_b, beta_b, eta_b, alpha_4_b, beta_4_b = self._unpack_theta(theta_b)
-        if term == 0:
-            prefactor = alpha_a * alpha_b
-        elif term == 1:
-            prefactor = beta_a * beta_b
-        elif term == 3:
-            prefactor = eta_a * eta_b
-        elif term == 2:
-            prefactor = alpha_a * beta_b + beta_a * alpha_b
-        elif term == 5:
-            prefactor = alpha_a * eta_b + eta_a * alpha_b
-        elif term == 4:
-            prefactor = beta_a * eta_b + eta_a * beta_b
-        elif term == 6:
-            prefactor = alpha_4_a * alpha_4_b
-        elif term == 7:
-            prefactor = alpha_a * alpha_4_b + alpha_4_a * alpha_b
-        elif term == 8:
-            prefactor = alpha_4_a * beta_b + beta_a * alpha_4_b
-        elif term == 9:
-            prefactor = beta_4_a * beta_4_b
-        elif term == 10:
-            prefactor = alpha_4_a * beta_4_b + beta_4_a * alpha_4_b
-        elif term == 11:
-            prefactor = beta_4_a * beta_b + beta_a * beta_4_b
-        elif term == 12:
-            prefactor = beta_4_a * alpha_b + alpha_a * beta_4_b
-        elif term == 13:
-            prefactor = alpha_4_a * eta_b + eta_a * alpha_4_b
-        elif term == 14:
-            prefactor = beta_4_a * eta_b + eta_a * beta_4_b
-        else:
-            raise ValueError(f"Invalid term {term}")
-        if prefactor == 0:
-            return np.zeros_like(self.rho_stat_handler.rho_stats["theta"])
-        else:
-            return prefactor * self.rho_stat_handler.rho_stats[f"rho_{term}_{p_or_m}"]
-
-    def compute_xi_psf_sys(self, theta_a, theta_b=None, p_or_m="p"):
-        """
-        Compute Xi Psf Sys.
-
-        Compute the systematic error on the cross-correlation given parameters (alpha, beta, eta)
-
-        Parameters
-        ----------
-        theta_a : tuple
-            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo bin a.
-
-        theta_b : tuple
-            Parameters (alpha, beta, (eta), (alpha_4, beta_4)) used to compute the systematic error from tomo bin b. If None, use tomo_bin_a only
-
-        p_or_m : str
-            If "p", compute the systematic error on the xi+ correlation. If "m", compute the systematic error on the xi- correlation.
-        Return
-        ------
-        np.array
-            xi_psf_sys
-        """
-
-        xi_psf_sys = np.zeros_like(self.rho_stat_handler.rho_stats["theta"])
-
-        terms = [0, 1, 2]
-
-        if self.use_eta:
-            terms += [3, 4, 5]
-
-        if self.use_fourth_moment:
-            terms += [7, 8, 9, 10, 11, 12]
-
-        if self.use_eta and self.use_fourth_moment:
-            terms += [6, 13, 14]
-
-        terms = sorted(terms)  # keep index 6 in the right place among the others
-
-        if theta_b is None:
-            theta_b = theta_a
-        for term in terms:
-            xi_psf_sys += self.compute_xi_psf_sys_term(
-                theta_a, theta_b, term, p_or_m=p_or_m
-            )
-
-        return xi_psf_sys
