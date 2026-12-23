@@ -21,6 +21,7 @@ dependencies = [
     "emcee>=3.1.4",
     # Keep the released cs_util range shared by the UNIONS stack.
     "cs_util>=0.1.0,<0.3",
+    "pyarrow>=27.0.0",
 ]
 
 [project.optional-dependencies]
@@ -45,6 +46,7 @@ dev = [
 [project.scripts]
 leakage_scale = "shear_psf_leakage.leakage_scale:main"
 leakage_object = "shear_psf_leakage.leakage_object:main"
+psf_swap = "shear_psf_leakage.psf_swap:main"
 
 [tool.black]
 line-length = 80
