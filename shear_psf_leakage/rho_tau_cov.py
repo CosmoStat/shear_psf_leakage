@@ -477,6 +477,11 @@ class CovTauTh:
             skies with different PSF fields. The default ``None`` leaves the term out,
             as the leakage fit requires: tau and rho share one PSF field, and the term
             cancels in the residual ``tau - rho @ theta``.
+        subtract_galaxy_mean : bool, optional
+            Covariance of tau measured with galaxies whose mean ellipticity is
+            subtracted, as ``TauStat`` measures it (default ``True``). ``False`` gives
+            that of galaxies as they are. A leakage fit with a free constant per
+            ellipticity component gives the same result with either.
         compute_minus : bool, optional
             Include the ``minus`` part of the cosmic variance (default ``True``).
         include_star_mt : bool, optional
@@ -523,6 +528,8 @@ class CovTauTh:
             cov = cov + self.compute_cv_tau(component, **kwargs)
         if kwargs.get("compute_minus", True):
             cov = cov + self.compute_cv_minus(component, **kwargs)
+        if kwargs.get("subtract_galaxy_mean", True):
+            cov = cov - self.compute_galaxy_mean(component)
         if component in ("00", "22", "55"):
             cov = 0.5 * (cov + cov.T)
         return cov
@@ -640,6 +647,59 @@ class CovTauTh:
                 / (np.pi * self.A * self.n_star)
             )
         return mt
+
+    @cached_property
+    def _constant_shape(self):
+        """``xi_+`` with each star field of galaxies of ellipticity (1, 0) and (0, 1), by
+        field label: what tau gains per unit of the galaxies' mean ellipticity."""
+        gal = treecorr.Catalog(
+            ra=self.gal.ra,
+            dec=self.gal.dec,
+            w=self.gal.w,
+            g1=np.ones_like(self.gal.g1),
+            g2=np.zeros_like(self.gal.g1),
+            ra_units="rad",
+            dec_units="rad",
+        )
+        stars = {"0": self.psf, "2": self.psf_error}
+        if self.use_eta:
+            stars["5"] = self.size_error
+        config = {
+            k: self.treecorr_config[k]
+            for k in ("nbins", "min_sep", "max_sep", "sep_units")
+        }
+        if self._num_threads is not None:
+            config["num_threads"] = self._num_threads
+        out = {}
+        for label, star in stars.items():
+            gg = treecorr.GGCorrelation(config)
+            gg.process(gal, star)
+            out[label] = np.array([gg.xip, -gg.xip_im])
+        return out
+
+    @staticmethod
+    def _mean_over_disc(xi, area):
+        """Mean of ``xi`` over all pairs of points in a disc of ``area`` (arcmin^2)."""
+        x = np.linspace(0.0, 1.0, 20001)
+        pairs = 16.0 / np.pi * x * (np.arccos(x) - x * np.sqrt(1.0 - x**2))
+        return integrate.simpson(pairs * xi(2.0 * np.sqrt(area / np.pi) * x), x=x)
+
+    def compute_galaxy_mean(self, component):
+        """
+        Compute what subtracting the galaxies' mean ellipticity takes out of ``component``.
+
+        Subtracting the mean ``m`` changes ``tau_b`` by ``-m . U_b``, with ``U_b`` the
+        correlation of a constant ellipticity with the star field ``b``. The part of
+        ``tau_b`` that varies with ``m`` is ``m . U_b`` itself, so the covariance loses
+        ``var(m) U_b . U_c``. ``var(m)``, per component, is the galaxies' shape noise
+        ``sigma_e / (n_e A)`` plus half the mean of ``xi_+`` over the pairs of the
+        survey, taken as a disc of area ``A``.
+        """
+        variance = self.sigma_e / (self.n_e * self.A) + 0.5 * self._mean_over_disc(
+            self.xi_plus_itp, self.A
+        )
+        b, c = (self._constant_shape[label] for label in component)
+        return variance * b.T @ c
 
     def _radial_grid(self, kwargs):
         nbin_rad = kwargs.get("nbin_rad", 300)
