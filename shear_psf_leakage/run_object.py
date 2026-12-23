@@ -645,35 +645,39 @@ class LeakageObject:
         # Prepare output directory
         obj.prepare_output()
 
-        if obj._params["test"]:
-            # 2D spin-consistent test fit
-            obj.test()
+        try:
+            if obj._params["test"]:
+                # 2D spin-consistent test fit
+                obj.test()
 
-        else:
-            obj.read_data(selection=selection)
+            else:
+                obj.read_data(selection=selection)
 
-            if obj._params["PSF_leakage"]:
-                # Object-by-object spin-consistent PSF leakage
+                if obj._params["PSF_leakage"]:
+                    # Object-by-object spin-consistent PSF leakage
 
-                # Set mix and order to default if not provided
-                if mix is None:
-                    mix = ["lin", "quad"]
-                if order is None:
-                    order = [True, False]
+                    # Set mix and order to default if not provided
+                    if mix is None:
+                        mix = ["lin", "quad"]
+                    if order is None:
+                        order = [True, False]
 
-                # Make sure mix and order are lists
-                if not isinstance(mix, list):
-                    mix = [mix]
-                if not isinstance(order, list):
-                    order = [order]
+                    # Make sure mix and order are lists
+                    if not isinstance(mix, list):
+                        mix = [mix]
+                    if not isinstance(order, list):
+                        order = [order]
 
-                for my_order in order:
-                    for my_mix in mix:
-                        obj.PSF_leakage(mix=my_mix, order=my_order)
+                    for my_order in order:
+                        for my_mix in mix:
+                            obj.PSF_leakage(mix=my_mix, order=my_order)
 
-            if obj._params["obs_leakage"]:
-                # Object-by-object dependence of general variables
-                obj.obs_leakage()
+                if obj._params["obs_leakage"]:
+                    # Object-by-object dependence of general variables
+                    obj.obs_leakage()
+        finally:
+            if obj._stats_file is not None:
+                obj._stats_file.close()
 
 
 def run_leakage_object(*args):

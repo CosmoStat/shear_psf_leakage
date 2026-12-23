@@ -15,6 +15,8 @@ from astropy.io import fits
 from astropy.table import Table
 from tqdm import tqdm
 
+from shear_psf_leakage.left_out import add_pair_corrections
+
 #: Seed for the k-means jackknife patch centres when ``params`` has no
 #: ``patch_seed`` entry, so repeated runs on the same input give the same patches.
 DEFAULT_PATCH_SEED = 1234
@@ -608,6 +610,7 @@ class RhoStat:
             self.use_eta = True
 
         self.verbose = verbose
+        self._star_rows = {}
 
     def build_cat_to_compute_rho(
         self,
@@ -617,6 +620,7 @@ class RhoStat:
         hdu=1,
         star_weights=None,
         patch_centers=None,
+        exposure=None,
     ):
         """
         build_cat_to_compute_rho
@@ -642,6 +646,10 @@ class RhoStat:
 
         patch_centers : np.ndarray, optional
             Shared jackknife patch centres.
+
+        exposure : np.ndarray, optional
+            Exposure of every row of the catalogue, needed to leave pairs of
+            stars out of the PSF fits (``load_fit`` of ``compute_rho_stats``).
         """
 
         psf_cat = self.catalogs.read_shear_cat(
@@ -696,6 +704,19 @@ class RhoStat:
                 weights=star_weights,
             )
 
+        if exposure is not None:
+            self._star_rows[catalog_id] = {
+                "exposure": np.asarray(exposure),
+                "T_star": np.asarray(
+                    psf_cat[self.catalogs._params["star_size"]], dtype=float
+                ),
+                "use": (
+                    np.ones(len(exposure), bool)
+                    if mask is None
+                    else np.asarray(mask, bool)
+                ),
+            }
+
         del psf_cat
 
         if self.verbose:
@@ -713,6 +734,8 @@ class RhoStat:
         write_patch_results=False,
         write_cov=False,
         second_catalog_id=None,
+        load_fit=None,
+        processes=1,
     ):
         """
         compute_rho_stats
@@ -732,6 +755,15 @@ class RhoStat:
             (defaults to ``catalog_id``). Pass an unweighted star catalogue here
             when ``catalog_id`` carries ``star_sky_weights`` to match tau's
             ``n_gal * n_star`` sky weighting.
+
+        load_fit : callable, optional
+            Returns the ``left_out.ExposureFit`` of an exposure. For a PSF fitted
+            to every star, whose catalogue holds the model without each star:
+            both stars of every pair are then left out of both fits. Needs
+            ``exposure`` in ``build_cat_to_compute_rho``, and sets rho_0 to rho_5.
+
+        processes : int, optional
+            Worker processes for ``load_fit``.
         """
         id2 = catalog_id if second_catalog_id is None else second_catalog_id
         if self.verbose:
@@ -757,17 +789,7 @@ class RhoStat:
             self.catalogs.get_cat("psf_error_" + catalog_id),
             self.catalogs.get_cat("psf_" + id2),
         )
-        if write_treecorr:
-            self.save_treecorr(
-                rho_0, filename_no_ext + "_rho_0.txt", write_patch_results, write_cov
-            )
-            self.save_treecorr(
-                rho_1, filename_no_ext + "_rho_1.txt", write_patch_results, write_cov
-            )
-            self.save_treecorr(
-                rho_2, filename_no_ext + "_rho_2.txt", write_patch_results, write_cov
-            )
-
+        size_rhos = {}
         if self.use_eta:
             rho_3 = treecorr.GGCorrelation(self._treecorr_config)
             rho_3.process(
@@ -784,6 +806,36 @@ class RhoStat:
                 self.catalogs.get_cat("psf_" + catalog_id),
                 self.catalogs.get_cat("psf_size_error_" + id2),
             )
+            size_rhos = {
+                ("w", "w"): rho_3,
+                ("e", "w"): rho_4,
+                ("p", "w"): rho_5,
+            }
+        if load_fit is not None:
+            self._leave_pairs_out(
+                {
+                    ("p", "p"): rho_0,
+                    ("e", "e"): rho_1,
+                    ("e", "p"): rho_2,
+                    **size_rhos,
+                },
+                catalog_id,
+                id2,
+                load_fit,
+                processes,
+            )
+        if write_treecorr:
+            self.save_treecorr(
+                rho_0, filename_no_ext + "_rho_0.txt", write_patch_results, write_cov
+            )
+            self.save_treecorr(
+                rho_1, filename_no_ext + "_rho_1.txt", write_patch_results, write_cov
+            )
+            self.save_treecorr(
+                rho_2, filename_no_ext + "_rho_2.txt", write_patch_results, write_cov
+            )
+
+        if self.use_eta:
             if write_treecorr:
                 self.save_treecorr(
                     rho_3,
@@ -1255,6 +1307,51 @@ class RhoStat:
             filename
         )  # A bit dirty just because of consistency of the datatype
         self.load_rho_stats(filename)
+
+    def _leave_pairs_out(self, rhos, id1, id2, load_fit, processes):
+        """Correct rho_0 to rho_5 to pairs of stars left out of both PSF fits."""
+        if self.use_fourth_moment:
+            raise NotImplementedError(
+                "pairs left out of the fit are not available for fourth moments"
+            )
+        if id1 not in self._star_rows or id2 not in self._star_rows:
+            raise ValueError(
+                "load_fit needs exposure= in build_cat_to_compute_rho"
+            )
+        rows = self._star_rows[id1]
+        n = len(rows["exposure"])
+        stars = {k: np.zeros(n, complex) for k in "pew"}
+        weights, patch = [], np.full(n, -1)
+        for id_ in (id1, id2):
+            use = self._star_rows[id_]["use"]
+            for k, name in zip("pew", ("psf_", "psf_error_", "psf_size_error_")):
+                if k == "w" and not self.use_eta:
+                    continue
+                cat = self.catalogs.get_cat(name + id_)
+                stars[k][use] = cat.g1 + 1j * cat.g2
+            w = np.zeros(n)
+            w[use] = cat.w
+            weights.append(w)
+            p = np.zeros(use.sum(), int) if cat.patch is None else cat.patch
+            if np.any((patch[use] >= 0) & (patch[use] != p)):
+                raise ValueError("both legs must share their jackknife patches")
+            patch[use] = p
+        stars["use"] = rows["use"] | self._star_rows[id2]["use"]
+        stars["star"] = stars["p"] + stars["e"]
+        stars["T_star"] = rows["T_star"]
+        stars["xyz"] = np.zeros((n, 3))
+        for id_ in (id1, id2):
+            cat = self.catalogs.get_cat("psf_" + id_)
+            stars["xyz"][self._star_rows[id_]["use"]] = np.column_stack(
+                [
+                    np.cos(cat.dec) * np.cos(cat.ra),
+                    np.cos(cat.dec) * np.sin(cat.ra),
+                    np.sin(cat.dec),
+                ]
+            )
+        add_pair_corrections(
+            rhos, stars, weights, patch, rows["exposure"], load_fit, processes=processes
+        )
 
     def save_rho_stats(self, filename):
         self.rho_stats.write(
