@@ -14,6 +14,9 @@ changes it by
 
     P_im (P_im u_i - P_ii u_m) / (P_ii (P_ii P_mm - P_im^2)).
 
+A model fitted in two stages is covered from the stage P belongs to: what the
+stars pass on through an earlier stage has to be measured with refits.
+
 The star catalogue holds the model without each star, so ``RhoStat`` already
 sums the one-star-out products over all pairs. ``add_pair_corrections`` adds, for
 the pairs close enough to matter, the difference to the products with both
