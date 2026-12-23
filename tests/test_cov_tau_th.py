@@ -5,6 +5,8 @@ from unittest.mock import patch
 import healpy as hp
 import numpy as np
 import pytest
+from scipy.integrate import simpson
+from scipy.special import j0
 
 from shear_psf_leakage.rho_tau_cov import CovTauTh
 
@@ -242,20 +244,53 @@ def test_star_centring_default_uncentred_and_opt_in_removes_mean():
     assert cov_cen.sigma_00 < cov_raw.sigma_00
 
 
-def test_cv_tau_plus_excluded_by_default():
+def _covariance(star_offset=0.0):
     cat_gal, cat_psf = _synthetic_catalogues(n_gal=150, n_star=150)
-    cov = CovTauTh(
+    for k in ("HSM_G1_PSF", "HSM_G1_STAR"):
+        cat_psf[k] = cat_psf[k] + star_offset
+    theta = np.geomspace(0.05, 500.0, 50)
+    return CovTauTh(
         cat_gal,
         cat_psf,
         1,
         TC_CFG,
         area=4.0,
-        xi_plus=lambda x: np.zeros_like(x, dtype=float),
-        xi_minus=lambda x: np.zeros_like(x, dtype=float),
+        xi_plus=(theta, 1e-4 * theta**-0.8),
+        xi_minus=(theta, 3e-5 * theta**-0.6),
     )
-    c_default = cov.compute_00_comp(compute_minus=False, nbin_ang=33, nbin_rad=40)
-    c_with_tau = cov.compute_00_comp(
-        compute_minus=False, include_cv_tau_plus=True, nbin_ang=33, nbin_rad=40
+
+
+def test_tau_cosmic_variance_only_with_theta_and_quadratic_in_it():
+    cov = _covariance()
+    quad = {"nbin_ang": 33, "nbin_rad": 40}
+    base = cov.build_cov(**quad)
+    theta = np.array([0.02, 1.2, 0.8])
+    assert np.allclose(cov.build_cov(theta=0 * theta, **quad), base, rtol=1e-12)
+    extra = cov.build_cov(theta=theta, **quad) - base
+    twice = cov.build_cov(theta=2 * theta, **quad) - base
+    assert np.all(np.diag(extra) > 0)
+    assert np.allclose(twice, 4 * extra, rtol=1e-8, atol=1e-8 * np.abs(extra).max())
+
+
+def test_tau_cosmic_variance_ignores_the_mean_of_the_stars():
+    """The galaxies are mean-subtracted, so a constant PSF ellipticity does not leak."""
+    quad = {"nbin_ang": 33, "nbin_rad": 40, "theta": (0.05, 0.0, 0.0)}
+    a, b = (_covariance(star_offset=x).compute_cv_tau("00", **quad) for x in (0, 0.03))
+    assert np.allclose(a, b, rtol=1e-8)
+
+
+def test_cv_minus_matches_hankel_space():
+    """With f(r) = int l dl / 2 pi F(l) J_4(l r), the minus term over all directions is
+    int l dl F1 F2 J_0(l b_i) J_0(l b_j) / (4 pi A). F = 2 pi l^4 exp(-l^2 s^2 / 2)
+    gives f = r^4 / s^10 exp(-r^2 / 2 s^2)."""
+    cov = object.__new__(CovTauTh)
+    cov.bins, cov.A = np.array([1.0, 10.0, 60.0]), 1.0
+    s1, s2 = 30.0, 45.0
+    got = cov._compute_cv_minus(
+        *(lambda r, s=s: r**4 / s**10 * np.exp(-(r**2) / (2 * s**2)) for s in (s1, s2))
     )
-    cv_tau = cov.compute_cv_tau_plus("00", nbin_ang=33, nbin_rad=40)
-    assert np.allclose(c_with_tau - c_default, cv_tau, rtol=1e-12)
+    ell = np.linspace(0.0, 12.0 / s1, 20001)
+    power = (2 * np.pi * ell**4) ** 2 * np.exp(-(ell**2) * (s1**2 + s2**2) / 2)
+    j = j0(ell * cov.bins[:, None])
+    want = simpson(ell * power * j[:, None] * j[None], x=ell) / (4 * np.pi)
+    assert np.allclose(got, want, rtol=1e-6)

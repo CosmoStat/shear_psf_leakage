@@ -17,6 +17,7 @@ Author: Sacha Guerrini
 """
 
 import os
+from functools import cached_property
 
 import healpy as hp
 import numpy as np
@@ -92,7 +93,7 @@ class CovTauTh:
               total area is invariant to RING vs NESTED).
             - ``nside`` : int, HEALPix nside for fallback ``get_area`` (default 4096).
             - ``center_stars`` : bool, mean-subtract star fields ``p``, ``de``, ``q`` before
-              computing variances, shot noise, and ``rho``/``tau`` interpolators
+              computing variances, shot noise, and ``rho`` interpolators
               (default ``False``, matching ``TauStat``'s uncentred star fields).
             - ``xi_plus``, ``xi_minus`` : callable or ``(theta_arcmin, xi)`` tuple giving the
               galaxy shear correlation functions (e.g. fiducial theory). Required by default
@@ -101,7 +102,7 @@ class CovTauTh:
               on unblinded or mock data.
             - ``use_data_xi_pm`` : bool, measure ``xi_plus``/``xi_minus`` directly from the
               galaxy catalogue when omitted (default ``False``, blind-safe).
-            - ``extrap_small`` : bool, hold ``rho``/``tau``/``xi`` constant below the smallest
+            - ``extrap_small`` : bool, hold ``rho``/``xi`` constant below the smallest
               measured bin instead of zeroing (default ``True``).
             - ``num_threads`` : int, TreeCorr thread count (default from ``treecorr_config``).
         """
@@ -180,7 +181,7 @@ class CovTauTh:
             self.sigma_05 = None
             self.sigma_25 = None
 
-        # Interpolate rho and tau statistics (one TreeCorr pass per pair of catalogues)
+        # Interpolate the rho statistics (one TreeCorr pass per pair of catalogues)
         self._gg_cache = {}
         corr_specs = [
             ("rho_0", self.psf, self.psf, False),
@@ -189,9 +190,6 @@ class CovTauTh:
             ("rho_3", self.size_error, self.size_error, True),
             ("rho_4", self.psf_error, self.size_error, True),
             ("rho_5", self.psf, self.size_error, True),
-            ("tau_0", self.gal, self.psf, False),
-            ("tau_2", self.gal, self.psf_error, False),
-            ("tau_5", self.gal, self.size_error, True),
         ]
         for name, c1, c2, needs_eta in corr_specs:
             if needs_eta and not self.use_eta:
@@ -239,11 +237,6 @@ class CovTauTh:
         gg.process(dummy_cat, dummy_cat)
         self.bins = gg.meanr
 
-        tau_itps = {
-            "0": {"p": self.tau_0_p_itp, "m": self.tau_0_m_itp},
-            "2": {"p": self.tau_2_p_itp, "m": self.tau_2_m_itp},
-            "5": {"p": self.tau_5_p_itp, "m": self.tau_5_m_itp},
-        }
         rho_itps = {
             "00": ({"p": self.rho_0_p_itp, "m": self.rho_0_m_itp}, self.sigma_00),
             "22": ({"p": self.rho_1_p_itp, "m": self.rho_1_m_itp}, self.sigma_22),
@@ -255,8 +248,6 @@ class CovTauTh:
         self._sn_cache = {}
         self.component_dict = {
             key: {
-                "eb": tau_itps[key[0]],
-                "ec": tau_itps[key[1]],
                 "bc": rho_itp,
                 "sigma_bc": sigma_bc,
                 "diag_pair": (key[0] * 2, key[1] * 2),
@@ -478,11 +469,16 @@ class CovTauTh:
 
         Keyword Arguments
         -----------------
+        theta : sequence of float, optional
+            Leakage coefficients ``(alpha, beta, eta)``, or ``(alpha, beta)`` when
+            ``use_eta`` is ``False``. With them, the covariance includes the
+            ``tau * tau`` cosmic-variance term of Wick's theorem, evaluated at the
+            noise-free ``tau = rho @ theta``. That is the scatter of tau itself between
+            skies with different PSF fields. The default ``None`` leaves the term out,
+            as the leakage fit requires: tau and rho share one PSF field, and the term
+            cancels in the residual ``tau - rho @ theta``.
         compute_minus : bool, optional
-            Include the ``xi_-`` / ``rho_-`` / ``tau_-`` cosmic-variance term (default ``True``).
-        include_cv_tau_plus : bool, optional
-            Include the ``tau_+ * tau_+`` cosmic-variance term (default ``False``, since
-            integrating noisy empirical ``tau_hat^2`` injects spurious variance).
+            Include the ``minus`` part of the cosmic variance (default ``True``).
         include_star_mt : bool, optional
             Include the star-side mixed term ``sigma_bc / (pi A n_star) * int xi_+``
             (default ``True``).
@@ -523,8 +519,8 @@ class CovTauTh:
             + self.compute_mt(component, **kwargs)
             + self.compute_cv_rho_plus(component, **kwargs)
         )
-        if kwargs.get("include_cv_tau_plus", False):
-            cov = cov + self.compute_cv_tau_plus(component, **kwargs)
+        if kwargs.get("theta") is not None:
+            cov = cov + self.compute_cv_tau(component, **kwargs)
         if kwargs.get("compute_minus", True):
             cov = cov + self.compute_cv_minus(component, **kwargs)
         if component in ("00", "22", "55"):
@@ -684,24 +680,70 @@ class CovTauTh:
         rho = self.component_dict[component]["bc"]
         return self._compute_cv_plus(self.xi_plus_itp, rho["p"], **kwargs)
 
-    def compute_cv_tau_plus(self, component, **kwargs):
+    @cached_property
+    def _centered_stars(self):
+        """The star catalogues with their mean ellipticities subtracted, by field label."""
+        cats = {"0": self.psf, "2": self.psf_error}
+        if self.use_eta:
+            cats["5"] = self.size_error
+        return {
+            label: treecorr.Catalog(
+                ra=cat.ra,
+                dec=cat.dec,
+                g1=cat.g1 - np.mean(cat.g1),
+                g2=cat.g2 - np.mean(cat.g2),
+                ra_units="rad",
+                dec_units="rad",
+            )
+            for label, cat in cats.items()
+        }
+
+    def _leakage_tau(self, field, theta, type):
         """
-        Compute the ``tau_+ * tau_+`` cosmic-variance block for ``component``.
+        Noise-free ``tau_+`` or ``tau_-`` of mean-subtracted galaxies that carry the
+        leakage ``theta``, against the star field ``field`` (``"0"``, ``"2"`` or ``"5"``).
+
+        Subtracting the galaxies' mean removes the leakage of the stars' mean, so tau is
+        ``rho @ theta`` of the mean-subtracted star fields.
+        """
+        stars = self._centered_stars
+        assert len(theta) == len(stars), "theta needs one coefficient per star field"
+        rho = [
+            self.build_interpolator(*(stars[f] for f in sorted((field, b))), type=type)
+            for b in stars
+        ]
+        return lambda x: sum(t * r(x) for t, r in zip(theta, rho))
+
+    def compute_cv_tau(self, component, **kwargs):
+        """
+        Compute the ``tau * tau`` cosmic-variance block for ``component`` at the
+        noise-free ``tau`` of the leakage coefficients ``theta``.
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
             % self.component_dict.keys()
         )
-        tau_b = self.component_dict[component]["eb"]
-        tau_c = self.component_dict[component]["ec"]
-        return self._compute_cv_plus(tau_b["p"], tau_c["p"], **kwargs)
+        plus, minus = (
+            [self._leakage_tau(field, kwargs["theta"], sign) for field in component]
+            for sign in ("plus", "minus")
+        )
+        cov = self._compute_cv_plus(*plus, **kwargs)
+        if kwargs.get("compute_minus", True):
+            cov = cov + self._compute_cv_minus(*minus, **kwargs)
+        return cov
 
     def _compute_cv_minus(self, f1_itp, f2_itp, **kwargs):
         """
-        Compute the ``xi_-`` cosmic-variance integral of two correlation functions.
+        Compute the ``minus`` cosmic-variance integral of two correlation functions.
 
-        Uses rotational invariance of the outer ``varphi`` integral (exact factor
-        ``2*pi`` at ``varphi = 0``).
+        The integrand is ``f1(|psi_a|) f2(|psi_b|) cos 4(phi_a - phi_b)``, with
+        ``psi_a = r - b_i``, ``psi_b = r + b_j`` and ``phi_a``, ``phi_b`` their polar
+        angles, over the vector ``r`` and the directions of ``b_i`` and ``b_j``. Turning
+        ``r``, ``b_i`` and ``b_j`` together turns ``phi_a`` and ``phi_b`` by the same
+        angle and leaves the integrand unchanged, so the direction of ``r`` integrates
+        to ``2*pi`` and is set to zero. The products ``cos * cos`` and ``sin * sin``
+        into which the cosine expands do depend on that direction; only their sum does
+        not (Schneider et al. 2002, Eq. 34).
         """
         nbin_ang = kwargs.get("nbin_ang", 129)
         phi_angle = np.linspace(0.0, 2.0 * np.pi, nbin_ang)
@@ -736,15 +778,11 @@ class CovTauTh:
 
     def compute_cv_minus(self, component, **kwargs):
         """
-        Compute the ``xi_- * rho_- + tau_- * tau_-`` cosmic-variance block for ``component``.
+        Compute the ``xi_- * rho_-`` cosmic-variance block for ``component``.
         """
         assert component in self.component_dict.keys(), (
             "The component must be in the following list: %s"
             % self.component_dict.keys()
         )
-        tau_b = self.component_dict[component]["eb"]
-        tau_c = self.component_dict[component]["ec"]
         rho = self.component_dict[component]["bc"]
-        return self._compute_cv_minus(tau_b["m"], tau_c["m"], **kwargs) + (
-            self._compute_cv_minus(self.xi_minus_itp, rho["m"], **kwargs)
-        )
+        return self._compute_cv_minus(self.xi_minus_itp, rho["m"], **kwargs)
