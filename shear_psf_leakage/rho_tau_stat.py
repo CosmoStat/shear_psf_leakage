@@ -44,6 +44,8 @@ def same_chip_factor(chip, w1, w2, held_out=None):
     """
     if held_out is not None:
         k = np.asarray(held_out, dtype=float)
+        if len(k) != len(chip):
+            raise ValueError("held_out and chip must list the same stars")
         return k / np.where(k > 1, k - 1, k)
     chip = np.unique(chip, return_inverse=True)[1].ravel()
     whole = np.bincount(chip, w1) * np.bincount(chip, w2)

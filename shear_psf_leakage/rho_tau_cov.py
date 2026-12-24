@@ -145,7 +145,9 @@ def chip_weights(chip, galaxies, each=None):
     """
     chip = np.unique(chip, return_inverse=True)[1].ravel()
     each = np.ones(len(chip)) if each is None else np.asarray(each, dtype=float)
-    w = each / np.bincount(chip, each)[chip] * np.asarray(galaxies)
+    whole = np.bincount(chip, each)[chip]
+    share = np.divide(each, whole, out=np.zeros_like(each), where=whole > 0)
+    w = share * np.asarray(galaxies)
     return w / w.mean()
 
 

@@ -518,6 +518,8 @@ def test_same_chip_factor_counts_stars_or_weights():
     for legs in ((w, np.ones(len(w))), (np.ones(len(w)), w)):
         assert np.allclose(same_chip_factor(chip, *legs), expected)
     assert np.allclose(same_chip_factor(chip, w, w, held_out=k), expected)
+    with pytest.raises(ValueError, match="same stars"):
+        same_chip_factor(chip, w, w, held_out=k[1:])
     v = w[:5]
     pairs = np.outer(v, v)[~np.eye(5, dtype=bool)].sum()
     assert np.allclose(same_chip_factor(chip, w, w)[:5], v.sum() ** 2 / pairs)
