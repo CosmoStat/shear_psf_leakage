@@ -23,6 +23,102 @@ DEFAULT_PATCH_SEED = 1234
 DEFAULT_PATCH_MIN_TOP = 6
 
 
+class SameChipPairs(treecorr.GGCorrelation):
+    """Star-star correlation that counts each pair on one chip ``k / (k - 1)`` times.
+
+    ShapePipe holds out a fixed share of each chip's stars, so a held-out star finds
+    ``k - 1`` others on its chip where a galaxy at its place finds ``k``. Most of the PSF
+    model's error is private to a chip, so without the factor rho lacks part of the error
+    that tau sees. Patches and jackknife covariances work as in TreeCorr.
+
+    Parameters
+    ----------
+    chip : array-like of int
+        Chip and exposure of each star, one number for each pair of them, in the order of
+        both catalogues.
+    held_out : array-like of int, optional
+        Stars held out on that chip, before any cut. The default counts them in ``chip``.
+    """
+
+    def __init__(self, config, chip, held_out=None, **kwargs):
+        super().__init__(config, **kwargs)
+        self._chip = np.unique(chip, return_inverse=True)[1].ravel()
+        self._held_out = (
+            np.bincount(self._chip)[self._chip]
+            if held_out is None
+            else np.asarray(held_out)
+        )
+        self._stars = None
+
+    def process(self, cat1, cat2, **kwargs):
+        if not len(cat1.ra) == len(cat2.ra) == len(self._chip) == len(self._held_out):
+            raise ValueError(
+                "chip, held_out and both catalogues must list the same stars"
+            )
+        self._stars = cat1, cat2
+        super().process(cat1, cat2, **kwargs)
+
+    def finalize(self, varg1, varg2):
+        (cat1, cat2), self._stars = self._stars, None
+        patch1, patch2 = (
+            np.zeros(len(c.ra), dtype=int) if c.patch is None else c.patch
+            for c in (cat1, cat2)
+        )
+        n_patch = 1 + max(patch1.max(), patch2.max())
+        unit = treecorr.config.parse_unit(self.sep_units or "rad")  # radians
+        edges = np.append(self.left_edges, self.right_edges[-1]) * unit
+        order = np.argsort(self._chip, kind="stable")
+        n_bin = len(edges) - 1
+        sums = np.zeros((7, n_patch**2 * n_bin))
+        # Stars of one chip are neighbours in `order`; `lag` runs over their distances in it.
+        for lag in range(1, len(order)):
+            a, b = order[:-lag], order[lag:]
+            same = self._chip[a] == self._chip[b]
+            if not same.any():
+                break
+            for i, j in ((a[same], b[same]), (b[same], a[same])):
+                # TreeCorr looks at the sky from inside: x points to smaller RA.
+                dy = cat2.dec[j] - cat1.dec[i]
+                dx = (cat2.ra[j] - cat1.ra[i] + np.pi) % (2 * np.pi) - np.pi
+                dx *= np.cos(0.5 * (cat1.dec[i] + cat2.dec[j]))
+                r = np.hypot(dx, dy)
+                theta = np.digitize(r, edges) - 1
+                ok = (theta >= 0) & (theta < n_bin)
+                i, j, r, theta, turn = (
+                    i[ok],
+                    j[ok],
+                    r[ok],
+                    theta[ok],
+                    (dy * 1j - dx)[ok],
+                )
+                weight = cat1.w[i] * cat2.w[j] / (self._held_out[i] - 1.0)
+                g1, g2 = cat1.g1[i] + 1j * cat1.g2[i], cat2.g1[j] + 1j * cat2.g2[j]
+                plus = g1 * np.conj(g2)
+                minus = g1 * g2 * (np.conj(turn) / np.abs(turn)) ** 4
+                place = (patch1[i] * n_patch + patch2[j]) * n_bin + theta
+                values = (
+                    plus.real,
+                    plus.imag,
+                    minus.real,
+                    minus.imag,
+                    r,
+                    np.log(r),
+                    np.ones_like(r),
+                )
+                for total, v in zip(sums, values):
+                    total += np.bincount(place, weight * v, len(total))
+        sums = sums.reshape(7, n_patch**2, n_bin)
+        names = ("xip", "xip_im", "xim", "xim_im", "meanr", "meanlogr", "weight")
+        targets = [(self, sums.sum(1))]
+        for (p1, p2), result in self.results.items():
+            targets.append((result, sums[:, p1 * n_patch + p2]))
+        for corr, add in targets:
+            for name, v in zip(names, add):
+                total = getattr(corr, name)
+                total += v
+        super().finalize(varg1, varg2)
+
+
 def neg_dash(
     ax,
     x_in,
@@ -709,6 +805,8 @@ class RhoStat:
         write_patch_results=False,
         write_cov=False,
         second_catalog_id=None,
+        chip=None,
+        held_out=None,
     ):
         """
         compute_rho_stats
@@ -728,7 +826,20 @@ class RhoStat:
             (defaults to ``catalog_id``). Pass an unweighted star catalogue here
             when ``catalog_id`` carries ``star_sky_weights`` to match tau's
             ``n_gal * n_star`` sky weighting.
+
+        chip : array-like of int, optional
+            Chip and exposure of each star, as one number. Pairs on one chip then count
+            ``k / (k - 1)`` times (`SameChipPairs`), as rho needs when a fixed share of
+            each chip's stars is held out.
+
+        held_out : array-like of int, optional
+            Stars held out on that chip before any cut (default: those in ``chip``).
         """
+        def correlation():
+            if chip is None:
+                return treecorr.GGCorrelation(self._treecorr_config)
+            return SameChipPairs(self._treecorr_config, chip, held_out)
+
         id2 = catalog_id if second_catalog_id is None else second_catalog_id
         if self.verbose:
             print(
@@ -738,17 +849,17 @@ class RhoStat:
             # Remove extension of the filename
             filename_no_ext = filename.split(".")[0]
 
-        rho_0 = treecorr.GGCorrelation(self._treecorr_config)
+        rho_0 = correlation()
         rho_0.process(
             self.catalogs.get_cat("psf_" + catalog_id),
             self.catalogs.get_cat("psf_" + id2),
         )
-        rho_1 = treecorr.GGCorrelation(self._treecorr_config)
+        rho_1 = correlation()
         rho_1.process(
             self.catalogs.get_cat("psf_error_" + catalog_id),
             self.catalogs.get_cat("psf_error_" + id2),
         )
-        rho_2 = treecorr.GGCorrelation(self._treecorr_config)
+        rho_2 = correlation()
         rho_2.process(
             self.catalogs.get_cat("psf_error_" + catalog_id),
             self.catalogs.get_cat("psf_" + id2),
@@ -765,17 +876,17 @@ class RhoStat:
             )
 
         if self.use_eta:
-            rho_3 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_3 = correlation()
             rho_3.process(
                 self.catalogs.get_cat("psf_size_error_" + catalog_id),
                 self.catalogs.get_cat("psf_size_error_" + id2),
             )
-            rho_4 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_4 = correlation()
             rho_4.process(
                 self.catalogs.get_cat("psf_error_" + catalog_id),
                 self.catalogs.get_cat("psf_size_error_" + id2),
             )
-            rho_5 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_5 = correlation()
             rho_5.process(
                 self.catalogs.get_cat("psf_" + catalog_id),
                 self.catalogs.get_cat("psf_size_error_" + id2),
@@ -801,37 +912,37 @@ class RhoStat:
                 )
 
         if self.use_fourth_moment:
-            rho_6 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_6 = correlation()
             rho_6.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
                 self.catalogs.get_cat("psf_fourth_moment_" + id2),
             )
-            rho_7 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_7 = correlation()
             rho_7.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
                 self.catalogs.get_cat("psf_" + id2),
             )
-            rho_8 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_8 = correlation()
             rho_8.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
                 self.catalogs.get_cat("psf_error_" + id2),
             )
-            rho_9 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_9 = correlation()
             rho_9.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
                 self.catalogs.get_cat("psf_fourth_moment_error_" + id2),
             )
-            rho_10 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_10 = correlation()
             rho_10.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
                 self.catalogs.get_cat("psf_fourth_moment_" + id2),
             )
-            rho_11 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_11 = correlation()
             rho_11.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
                 self.catalogs.get_cat("psf_" + id2),
             )
-            rho_12 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_12 = correlation()
             rho_12.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
                 self.catalogs.get_cat("psf_error_" + id2),
@@ -882,12 +993,12 @@ class RhoStat:
                 )
 
         if self.use_eta and self.use_fourth_moment:
-            rho_13 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_13 = correlation()
             rho_13.process(
                 self.catalogs.get_cat("psf_fourth_moment_" + catalog_id),
                 self.catalogs.get_cat("psf_size_error_" + id2),
             )
-            rho_14 = treecorr.GGCorrelation(self._treecorr_config)
+            rho_14 = correlation()
             rho_14.process(
                 self.catalogs.get_cat("psf_fourth_moment_error_" + catalog_id),
                 self.catalogs.get_cat("psf_size_error_" + id2),
