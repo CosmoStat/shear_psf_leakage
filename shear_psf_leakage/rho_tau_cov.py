@@ -119,6 +119,36 @@ def star_sky_weights(
     return w_s / mean_w if mean_w > 0 else w_s
 
 
+def chip_weights(chip, galaxies, each=None):
+    """Per-star weights with which every chip counts by its galaxies.
+
+    A star's weight is its share of its chip's stars, times the galaxy weight on the chip.
+    It replaces `star_sky_weights` where that galaxy weight is known, follows star density
+    and exposure overlaps down to single chips, and lets precise stars count more. Pass
+    ``chip`` to ``RhoStat.compute_rho_stats`` too: the pairs a chip lacks matter more
+    when few stars hold its weight.
+
+    Parameters
+    ----------
+    chip : array-like of int
+        Chip and exposure of each star, as one number.
+    galaxies : array-like
+        Galaxy weight on each star's chip, every galaxy's weight shared between its
+        exposures.
+    each : array-like, optional
+        Weight of each star among those of its chip, such as its inverse variance.
+
+    Returns
+    -------
+    numpy.ndarray
+        Per-star weights normalised to unit mean.
+    """
+    chip = np.unique(chip, return_inverse=True)[1].ravel()
+    each = np.ones(len(chip)) if each is None else np.asarray(each, dtype=float)
+    w = each / np.bincount(chip, each)[chip] * np.asarray(galaxies)
+    return w / w.mean()
+
+
 class CovTauTh:
     """Semi-analytical Gaussian covariance of the rho and tau statistics.
 

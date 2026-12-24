@@ -188,6 +188,9 @@ class _Pairs:
             )
             k = k * n_bin + bins
             weight = cat["w1"][r1] * cat["w2"][r2]
+            if "chip" in cat:
+                same = cat["chip"][r1] == cat["chip"][r2]
+                weight = weight * np.where(same, cat["same_chip"][r1], 1.0)
             sums = np.empty((len(self.legs), 2, len(patches), n_bin))
             for q, (x, y) in enumerate(self.legs):
                 for s, conj in enumerate((np.conj, lambda v: v)):
@@ -229,7 +232,8 @@ def add_pair_corrections(
     stars : dict of numpy.ndarray
         Complex "p", "e", "w", "star" (measured ellipticity) and the measured
         size "T_star" of every catalogue row, for the model without that star;
-        "use", the rows that were correlated.
+        "use", the rows that were correlated. Optionally "chip" and "same_chip": pairs
+        with one value of "chip" count "same_chip" times.
     weights : tuple of numpy.ndarray
         Weights of every catalogue row on the first and second leg.
     patch : numpy.ndarray

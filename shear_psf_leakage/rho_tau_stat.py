@@ -25,13 +25,41 @@ DEFAULT_PATCH_SEED = 1234
 DEFAULT_PATCH_MIN_TOP = 6
 
 
-class SameChipPairs(treecorr.GGCorrelation):
-    """Star-star correlation that counts each pair on one chip ``k / (k - 1)`` times.
+def same_chip_factor(chip, w1, w2, held_out=None):
+    """How often each star's pairs on its own chip must count to stand for a galaxy's.
 
-    ShapePipe holds out a fixed share of each chip's stars, so a held-out star finds
-    ``k - 1`` others on its chip where a galaxy at its place finds ``k``. Most of the PSF
-    model's error is private to a chip, so without the factor rho lacks part of the error
-    that tau sees. Patches and jackknife covariances work as in TreeCorr.
+    The pairs of different stars on a chip carry ``sum(w1) sum(w2) - sum(w1 w2)`` of the
+    weight ``sum(w1) sum(w2)`` that a galaxy density equal to the weights would have. The
+    factor is ``k / (k - 1)`` for ``k`` stars when either leg is unweighted, and larger
+    when a few stars hold most of the weight on both legs. It is 1 on a chip with one star.
+
+    Parameters
+    ----------
+    chip : array-like of int
+        Chip and exposure of each star, as one number.
+    w1, w2 : array-like
+        Weights of each star on the two legs.
+    held_out : array-like of int, optional
+        Number ``k`` of stars on each star's chip, to use in place of the weights.
+    """
+    if held_out is not None:
+        k = np.asarray(held_out, dtype=float)
+        return k / np.where(k > 1, k - 1, k)
+    chip = np.unique(chip, return_inverse=True)[1].ravel()
+    whole = np.bincount(chip, w1) * np.bincount(chip, w2)
+    pairs = np.where(np.bincount(chip) > 1, whole - np.bincount(chip, w1 * w2), 0.0)
+    return np.divide(whole, pairs, out=np.ones_like(whole), where=pairs > 0)[chip]
+
+
+class SameChipPairs(treecorr.GGCorrelation):
+    """Star-star correlation that makes up for the pairs of stars one chip lacks.
+
+    A star makes no pair with itself. Where the number of stars on a chip is set, by
+    holding out a fixed share of them or by weights that sum to the chip's galaxies, two
+    stars are therefore on one chip more rarely than a galaxy and a star are. Most of the
+    PSF model's error is private to a chip, so rho lacks part of the error that tau sees.
+    Each pair on one chip counts `same_chip_factor` times. Patches and jackknife
+    covariances work as in TreeCorr.
 
     Parameters
     ----------
@@ -39,24 +67,19 @@ class SameChipPairs(treecorr.GGCorrelation):
         Chip and exposure of each star, one number for each pair of them, in the order of
         both catalogues.
     held_out : array-like of int, optional
-        Stars held out on that chip, before any cut. The default counts them in ``chip``.
+        Stars held out on that chip, before any cut, for a factor ``k / (k - 1)``. The
+        default takes the factor from the weights of the stars in the catalogues.
     """
 
     def __init__(self, config, chip, held_out=None, **kwargs):
         super().__init__(config, **kwargs)
         self._chip = np.unique(chip, return_inverse=True)[1].ravel()
-        self._held_out = (
-            np.bincount(self._chip)[self._chip]
-            if held_out is None
-            else np.asarray(held_out)
-        )
+        self._held_out = held_out
         self._stars = None
 
     def process(self, cat1, cat2, **kwargs):
-        if not len(cat1.ra) == len(cat2.ra) == len(self._chip) == len(self._held_out):
-            raise ValueError(
-                "chip, held_out and both catalogues must list the same stars"
-            )
+        if not len(cat1.ra) == len(cat2.ra) == len(self._chip):
+            raise ValueError("chip and both catalogues must list the same stars")
         self._stars = cat1, cat2
         super().process(cat1, cat2, **kwargs)
 
@@ -69,6 +92,7 @@ class SameChipPairs(treecorr.GGCorrelation):
         n_patch = 1 + max(patch1.max(), patch2.max())
         unit = treecorr.config.parse_unit(self.sep_units or "rad")  # radians
         edges = np.append(self.left_edges, self.right_edges[-1]) * unit
+        extra = same_chip_factor(self._chip, cat1.w, cat2.w, self._held_out) - 1.0
         order = np.argsort(self._chip, kind="stable")
         n_bin = len(edges) - 1
         sums = np.zeros((7, n_patch**2 * n_bin))
@@ -93,7 +117,7 @@ class SameChipPairs(treecorr.GGCorrelation):
                     theta[ok],
                     (dy * 1j - dx)[ok],
                 )
-                weight = cat1.w[i] * cat2.w[j] / (self._held_out[i] - 1.0)
+                weight = cat1.w[i] * cat2.w[j] * extra[i]
                 g1, g2 = cat1.g1[i] + 1j * cat1.g2[i], cat2.g1[j] + 1j * cat2.g2[j]
                 plus = g1 * np.conj(g2)
                 minus = g1 * g2 * (np.conj(turn) / np.abs(turn)) ** 4
@@ -864,12 +888,14 @@ class RhoStat:
             Worker processes for ``load_fit``.
 
         chip : array-like of int, optional
-            Chip and exposure of each star, as one number. Pairs on one chip then count
-            ``k / (k - 1)`` times (`SameChipPairs`), as rho needs when a fixed share of
-            each chip's stars is held out.
+            Chip and exposure of each correlated star, as one number. Pairs on one chip
+            then count `same_chip_factor` times (`SameChipPairs`), as rho needs when a
+            fixed share of each chip's stars is held out, or when the stars carry
+            `chip_weights`. Works with ``load_fit``.
 
         held_out : array-like of int, optional
-            Stars held out on that chip before any cut (default: those in ``chip``).
+            Stars held out on that chip before any cut (default: the factor follows from
+            the stars' weights).
         """
         def correlation():
             if chip is None:
@@ -934,6 +960,8 @@ class RhoStat:
                 id2,
                 load_fit,
                 processes,
+                chip,
+                held_out,
             )
         if write_treecorr:
             self.save_treecorr(
@@ -1419,7 +1447,9 @@ class RhoStat:
         )  # A bit dirty just because of consistency of the datatype
         self.load_rho_stats(filename)
 
-    def _leave_pairs_out(self, rhos, id1, id2, load_fit, processes):
+    def _leave_pairs_out(
+        self, rhos, id1, id2, load_fit, processes, chip=None, held_out=None
+    ):
         """Correct rho_0 to rho_5 to pairs of stars left out of both PSF fits."""
         if self.use_fourth_moment:
             raise NotImplementedError(
@@ -1459,6 +1489,13 @@ class RhoStat:
                     np.cos(cat.dec) * np.sin(cat.ra),
                     np.sin(cat.dec),
                 ]
+            )
+        if chip is not None:
+            use = rows["use"]
+            stars["chip"], stars["same_chip"] = np.full(n, -1), np.ones(n)
+            stars["chip"][use] = np.unique(chip, return_inverse=True)[1].ravel()
+            stars["same_chip"][use] = same_chip_factor(
+                chip, weights[0][use], weights[1][use], held_out
             )
         add_pair_corrections(
             rhos, stars, weights, patch, rows["exposure"], load_fit, processes=processes

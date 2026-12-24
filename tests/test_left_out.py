@@ -5,7 +5,7 @@ import pytest
 import treecorr
 
 from shear_psf_leakage.left_out import ExposureFit
-from shear_psf_leakage.rho_tau_stat import RhoStat
+from shear_psf_leakage.rho_tau_stat import RhoStat, same_chip_factor
 
 CONFIG = {
     "nbins": 4,
@@ -81,7 +81,7 @@ def _refit(fits, cat, e, star, others):
     )
 
 
-def _by_refits(table, cat, fits, use, w1, w2):
+def _by_refits(table, cat, fits, use, w1, w2, chip=None, factor=None):
     """rho_0 to rho_5 pair by pair, TreeCorr correlating the two stars of each."""
     ra, dec, exp = table["RA"], table["Dec"], cat["exp"]
     # starting threads for catalogues of one star would dominate the time
@@ -101,6 +101,8 @@ def _by_refits(table, cat, fits, use, w1, w2):
             )
             if d * 60 > 9.1 or j in objects(i):
                 continue
+            same = chip is not None and chip[i] == chip[j]
+            times = factor[i] if same else 1.0
             out = np.concatenate([objects(i), objects(j)])
             fields = []
             for s in (i, j):
@@ -130,9 +132,9 @@ def _by_refits(table, cat, fits, use, w1, w2):
                     )
                 )
                 g.process_cross(a, b)
-                sums[q] += g.xip, g.xim
+                sums[q] += times * np.array([g.xip, g.xim])
                 if q == 0:
-                    norm += g.weight
+                    norm += times * g.weight
     treecorr.set_max_omp_threads(None)
     return sums / norm
 
@@ -197,3 +199,32 @@ def test_pairs_out_equal_refits(tmp_path, refits, processes):
     assert (
         np.abs(one - truth)[1, 0].max() > 100 * np.abs(pair - truth)[1, 0].max()
     )
+
+
+def test_pairs_out_with_same_chip_pairs_made_up_for(tmp_path, refits):
+    """Pairs on one chip count more often in the correlation and in its correction alike."""
+    table, cat, fits, use, w1, w2, _ = refits
+    chip = 2 * cat["exp"] + (table["RA"] > 150)
+    factor = np.ones(len(use))
+    factor[use] = same_chip_factor(chip[use], w1[use], w2[use])
+    assert factor.max() > 1.1
+    truth = _by_refits(table, cat, fits, use, w1, w2, chip, factor)
+    rho = RhoStat(output=str(tmp_path), treecorr_config=CONFIG)
+    rho.catalogs._params["patch_number"] = 4
+    kwargs = dict(mask=use, exposure=cat["exp"])
+    rho.build_cat_to_compute_rho(table, "a", star_weights=w1, **kwargs)
+    centers = rho.catalogs.get_cat("psf_a").patch_centers
+    rho.build_cat_to_compute_rho(
+        table, "b", star_weights=w2, patch_centers=centers, **kwargs
+    )
+    rho.compute_rho_stats(
+        "a",
+        "chips.fits",
+        second_catalog_id="b",
+        load_fit=fits.__getitem__,
+        chip=chip[use],
+    )
+    got = np.array(
+        [[rho.rho_stats[f"rho_{q}_{s}"] for s in "pm"] for q in range(6)]
+    )
+    np.testing.assert_allclose(got, truth, rtol=2e-3, atol=1e-10)

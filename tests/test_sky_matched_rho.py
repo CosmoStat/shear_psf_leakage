@@ -9,11 +9,17 @@ import treecorr
 
 from shear_psf_leakage.rho_tau_cov import (
     CovTauTh,
+    chip_weights,
     exposures_at_stars,
     residual_cov,
     star_sky_weights,
 )
-from shear_psf_leakage.rho_tau_stat import RhoStat, SameChipPairs, TauStat
+from shear_psf_leakage.rho_tau_stat import (
+    RhoStat,
+    SameChipPairs,
+    TauStat,
+    same_chip_factor,
+)
 
 CONFIG = {
     "nbins": 5,
@@ -502,3 +508,61 @@ def test_overlaps_and_same_chip_pairs_remove_beta_bias():
     both = tau / xi(SameChipPairs(config, chip), weights(n_star), star)
     assert sky_only > 1.3 and overlaps > 1.1 and chips > 1.05
     assert both == pytest.approx(1.0, abs=0.03)
+
+
+def test_same_chip_factor_counts_stars_or_weights():
+    chip = np.repeat([4, 9, 2], [5, 2, 1])
+    w = np.random.default_rng(0).uniform(0.2, 3, len(chip))
+    k = np.repeat([5.0, 2.0, 1.0], [5, 2, 1])
+    expected = np.where(k > 1, k / np.maximum(k - 1, 1), 1)
+    for legs in ((w, np.ones(len(w))), (np.ones(len(w)), w)):
+        assert np.allclose(same_chip_factor(chip, *legs), expected)
+    assert np.allclose(same_chip_factor(chip, w, w, held_out=k), expected)
+    v = w[:5]
+    pairs = np.outer(v, v)[~np.eye(5, dtype=bool)].sum()
+    assert np.allclose(same_chip_factor(chip, w, w)[:5], v.sum() ** 2 / pairs)
+
+
+def test_chip_weights_on_both_stars_give_rho_at_the_galaxies():
+    """Few stars of very unequal weight on chips with unequal galaxies: rho as the galaxies have it."""
+    rng = np.random.default_rng(5)
+    size, side = 0.2, 70  # chips of 12 arcmin in one exposure
+    richness = rng.integers(1, 4, (side, side))
+    error = rng.normal(0, 0.01, (side, side, 2)) / np.sqrt(richness)[..., None]
+
+    def catalogue(cx, cy, w=None):
+        x, y = cx + rng.uniform(size=len(cx)), cy + rng.uniform(size=len(cx))
+        g = error[cx, cy]
+        return treecorr.Catalog(
+            ra=x * size,
+            dec=(y - 0.5 * side) * size,
+            g1=g[:, 0],
+            g2=g[:, 1],
+            w=w,
+            ra_units="deg",
+            dec_units="deg",
+        )
+
+    def spread(number):
+        cx, cy = np.indices((side, side)).reshape(2, -1)
+        return np.repeat(cx, number.ravel()), np.repeat(cy, number.ravel())
+
+    config = dict(
+        nbins=1, min_sep=1.0, max_sep=6.0, sep_units="arcmin", num_threads=2
+    )
+
+    def xi(corr, a, b):
+        corr.process(a, b)
+        return corr.xip[0]
+
+    # A fixed number of galaxies on each chip would lack pairs as the stars do.
+    galaxies = catalogue(*spread(rng.poisson(30 * richness)))
+    truth = xi(treecorr.GGCorrelation(config), galaxies, galaxies)
+    cx, cy = spread(rng.integers(4, 16, (side, side)))
+    chip = cx * side + cy
+    each = rng.lognormal(0, 1.2, len(chip))
+    stars = catalogue(cx, cy, chip_weights(chip, richness[cx, cy], each))
+    alone = xi(treecorr.GGCorrelation(config), stars, stars)
+    made_up = xi(SameChipPairs(config, chip), stars, stars)
+    assert alone / truth < 0.92
+    assert made_up / truth == pytest.approx(1.0, abs=0.05)
