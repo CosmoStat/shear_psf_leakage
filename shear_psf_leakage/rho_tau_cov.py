@@ -50,8 +50,18 @@ RHO_STATS = (("0", "0"), ("2", "2"), ("0", "2"), ("5", "5"), ("2", "5"), ("0", "
 R_MIN, R_MAX = 8e-2, 1e3
 
 
+def exposures_at_stars(ra_gal, dec_gal, n_exposure, ra_star, dec_star, neighbours=5):
+    """Number of exposures at each star, from ``n_exposure`` of the nearest galaxies.
+
+    The harmonic mean over ``neighbours`` galaxies, since stars are divided by it.
+    Coordinates in degrees."""
+    xyz = lambda ra, dec: hp.ang2vec(np.asarray(ra), np.asarray(dec), lonlat=True)
+    nearest = cKDTree(xyz(ra_gal, dec_gal)).query(xyz(ra_star, dec_star), neighbours)[1]
+    return 1.0 / np.mean(1.0 / np.asarray(n_exposure)[nearest], axis=1)
+
+
 def star_sky_weights(
-    ra_gal, dec_gal, w_gal, ra_star, dec_star, nside=128, units="deg"
+    ra_gal, dec_gal, w_gal, ra_star, dec_star, nside=128, units="deg", exposures=None
 ):
     """Per-star weights ``n_gal / n_star`` on a HEALPix grid, matching galaxy sky density.
 
@@ -72,6 +82,12 @@ def star_sky_weights(
         HEALPix resolution of the density ratio map.
     units : {"deg", "rad"}
         Coordinate units of ``ra_*`` and ``dec_*``.
+    exposures : array-like or None
+        Number of exposures at each star (`exposures_at_stars`). A star catalogue lists a
+        star once for each exposure and a galaxy catalogue lists a galaxy once, so star
+        pairs come too often from places with many exposures, where two stars are less
+        likely to share one. With this, each star first counts ``1 / exposures``; the
+        pattern of overlaps is finer than ``nside`` resolves.
 
     Returns
     -------
@@ -93,11 +109,12 @@ def star_sky_weights(
         weights=None if w_gal is None else np.asarray(w_gal, dtype=float),
         minlength=npix,
     ).astype(float)
-    n_star = np.bincount(ps, minlength=npix).astype(float)
+    each = np.ones(len(ps)) if exposures is None else 1.0 / np.asarray(exposures)
+    n_star = np.bincount(ps, weights=each, minlength=npix)
     ratio = np.zeros(npix, dtype=float)
     ok = n_star > 0
     ratio[ok] = n_gal[ok] / n_star[ok]
-    w_s = ratio[ps]
+    w_s = ratio[ps] * each
     mean_w = float(np.mean(w_s))
     return w_s / mean_w if mean_w > 0 else w_s
 

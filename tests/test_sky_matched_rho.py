@@ -5,13 +5,15 @@ from unittest.mock import patch
 import healpy as hp
 import numpy as np
 import pytest
+import treecorr
 
 from shear_psf_leakage.rho_tau_cov import (
     CovTauTh,
+    exposures_at_stars,
     residual_cov,
     star_sky_weights,
 )
-from shear_psf_leakage.rho_tau_stat import RhoStat, TauStat
+from shear_psf_leakage.rho_tau_stat import RhoStat, SameChipPairs, TauStat
 
 CONFIG = {
     "nbins": 5,
@@ -414,3 +416,89 @@ def test_rho_stat_sky_matched_removes_star_density_beta_bias(tmp_path):
         beta_plain > 1.25
     )  # plain rho under-weights sparse half and biases beta high
     assert abs(beta_matched - beta_true) < 0.05
+
+
+def _star_catalogue(rng, n, **kwargs):
+    ra, dec = rng.uniform(0, 1.0, n), rng.uniform(30, 30.8, n)
+    g1, g2 = rng.normal(0, 0.02, (2, n))
+    return treecorr.Catalog(ra=ra, dec=dec, g1=g1, g2=g2, ra_units="deg", dec_units="deg", **kwargs)
+
+
+def test_same_chip_pairs_equal_a_sum_over_chips():
+    """The extra pairs, patch by patch, are those TreeCorr finds on each chip, times 1 / (k - 1)."""
+    rng = np.random.default_rng(3)
+    n = 400
+    chip, patch = rng.integers(0, 20, n), rng.integers(0, 6, n)
+    held_out = np.bincount(chip)[chip] + 2
+    plain = _star_catalogue(rng, n, patch=patch)
+    columns = dict(ra=plain.ra, dec=plain.dec, g1=plain.g1, g2=plain.g2, ra_units="rad", dec_units="rad")
+    first = treecorr.Catalog(**columns, w=rng.uniform(0.5, 2, n), patch=patch)
+    config = dict(nbins=5, min_sep=1.0, max_sep=60.0, sep_units="arcmin", bin_slop=0.0, var_method="jackknife")
+
+    def process(corr, a, b, **kwargs):
+        corr.process(a, b, **kwargs)
+        return corr
+
+    whole = process(treecorr.GGCorrelation(config), first, plain)
+    got = process(SameChipPairs(config, chip, held_out), first, plain)
+    expected = {k: getattr(whole, k) * whole.weight for k in ("xip", "xim", "meanr")} | {"weight": whole.weight.copy()}
+    for c in range(20):
+        m = chip == c
+        one, other = (
+            treecorr.Catalog(**{k: v[m] if k[1:] != "a_units" and k != "dec_units" else v for k, v in columns.items()}, w=w)
+            for w in (first.w[m] / (held_out[m] - 1), np.ones(m.sum()))
+        )
+        gg = process(treecorr.GGCorrelation(config), one, other)
+        for k in ("xip", "xim", "meanr"):
+            expected[k] += getattr(gg, k) * gg.weight
+        expected["weight"] += gg.weight
+    assert np.allclose(got.weight, expected["weight"], rtol=1e-6)
+    for k in ("xip", "xim", "meanr"):
+        assert np.allclose(getattr(got, k) * got.weight, expected[k], rtol=1e-3, atol=1e-5 * np.abs(expected[k]).max())
+
+    # The jackknife rebuilds the correlation from its patches.
+    assert np.allclose(sum(r.weight for r in got.results.values()), got.weight, atol=0)
+    assert np.all(got.varxip > 0) and not np.allclose(got.varxip, whole.varxip, atol=0)
+
+
+def test_overlaps_and_same_chip_pairs_remove_beta_bias():
+    """PSF errors private to a chip, few held-out stars on each, and one to four exposures: only both weights give beta."""
+    rng = np.random.default_rng(11)
+    size, n_exposure, k = 0.2, 4, 4  # chips of 12 arcmin, stacked up to four deep
+    side = 60
+    galaxies, stars, errors = [], [], []
+    depth = rng.integers(1, n_exposure + 1, (side, side))
+    x, y = rng.uniform(0, side, (2, 120 * side**2))
+    field = rng.normal(0, 0.01, (n_exposure, side, side, 2))
+    cell = lambda x, y: (x.astype(int), y.astype(int))
+    n_gal = depth[cell(x, y)]
+    seen = np.arange(n_exposure)[:, None] < n_gal
+    e = (field[:, *cell(x, y)] * seen[..., None]).sum(0) / n_gal[:, None]
+    exposure, cx, cy = np.nonzero(np.arange(n_exposure)[:, None, None] < depth)
+    exposure, cx, cy = (np.repeat(v, k) for v in (exposure, cx, cy))
+    sx, sy = cx + rng.uniform(size=len(cx)), cy + rng.uniform(size=len(cx))
+    d = field[exposure, cx, cy]
+    sky = lambda x, y: (x * size, y * size - 0.5 * side * size)
+    (ra, dec), (ra_s, dec_s) = sky(x, y), sky(sx, sy)
+    n_star = exposures_at_stars(ra, dec, n_gal, ra_s, dec_s)
+    # Away from the borders of a chip the nearest galaxies have exactly its star's exposures.
+    inside = (np.abs(sx % 1 - 0.5) < 0.3) & (np.abs(sy % 1 - 0.5) < 0.3)
+    assert np.mean(np.isclose(n_star, depth[cx, cy])[inside]) > 0.95
+
+    chip = exposure * side**2 + cx * side + cy
+    config = dict(nbins=1, min_sep=1.0, max_sep=6.0, sep_units="arcmin", num_threads=2)
+    catalogue = lambda ra, dec, g, w=None: treecorr.Catalog(ra=ra, dec=dec, g1=g[:, 0], g2=g[:, 1], w=w, ra_units="deg", dec_units="deg")
+
+    def xi(corr, a, b):
+        corr.process(a, b)
+        return corr.xip[0]
+
+    star = catalogue(ra_s, dec_s, d)
+    tau = xi(treecorr.GGCorrelation(config), catalogue(ra, dec, e), star)
+    weights = lambda n: catalogue(ra_s, dec_s, d, star_sky_weights(ra, dec, None, ra_s, dec_s, nside=16, exposures=n))
+    sky_only = tau / xi(treecorr.GGCorrelation(config), weights(None), star)
+    overlaps = tau / xi(treecorr.GGCorrelation(config), weights(n_star), star)
+    chips = tau / xi(SameChipPairs(config, chip), weights(None), star)
+    both = tau / xi(SameChipPairs(config, chip), weights(n_star), star)
+    assert sky_only > 1.3 and overlaps > 1.1 and chips > 1.05
+    assert both == pytest.approx(1.0, abs=0.03)
