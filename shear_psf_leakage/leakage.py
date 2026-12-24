@@ -278,56 +278,95 @@ def jackknife_mean_std(
     weights,
     remove_size=0.1,
     n_realization=100,
+    patch_ids=None,
 ):
-    """Jackknife Mean Standard Devitation.
+    """Jackknife Mean and Standard Error.
 
-    Computes weighted mean and standard deviation from jackknife resampling.
+    Computes the weighted mean and delete-1 jackknife standard error.
+
+    When ``patch_ids`` is given, performs a delete-1 spatial patch jackknife
+    leaving out each unique patch once without replacement. Otherwise,
+    partitions the sample into disjoint equal-sized blocks without replacement
+    (interleaved across input order so sorted-bin callers stay balanced) and
+    applies the exact delete-1 jackknife variance scaling
+    ``sqrt((K - 1) / K * sum((mu_(-k) - mu_bar)^2))``.
 
     Parameters
     ----------
-    data : list
-        input sample
-    weights : list
-        weights
+    data : array-like
+        Input sample values.
+    weights : array-like
+        Non-negative sample weights.
     remove_size : float, optional
-        fraction of input sample to remove for each jackknife resampling,
-        default is ``0.1``
-    n_realisation : int, optional
-        number of jackknife resamples, default is ``100``
+        Fraction in ``(0, 1)`` used as a fallback when ``patch_ids`` is
+        ``None`` and ``n_realization`` is not set; validated to lie in
+        ``(0, 1)``. Default is ``0.1``.
+    n_realization : int, optional
+        Number of disjoint jackknife blocks when ``patch_ids`` is ``None``
+        (clamped to ``[2, len(data)]``). Default is ``100``.
+    patch_ids : array-like, optional
+        Spatial patch labels (same length as ``data``) for delete-1 spatial
+        patch jackknife.
 
     Returns
     -------
-    numpy.ndarray
-        weighted mean
-    numpy.ndarray
-        weighted standard deviation
-
-
+    tuple of float
+        ``(weighted_mean, jackknife_std)``
     """
-    samp_size = len(data)
-    keep_size_pc = 1 - remove_size
+    if not (0.0 < remove_size < 1.0):
+        raise ValueError("remove_size must be in (0, 1)")
 
-    if keep_size_pc < 0:
-        raise ValueError("remove size should be in [0, 1]")
+    y = np.asarray(data, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if y.shape != w.shape:
+        raise ValueError("data and weights must have the same shape")
 
-    subsamp_size = int(samp_size * keep_size_pc)
+    valid = np.isfinite(y) & np.isfinite(w) & (w > 0.0)
+    if patch_ids is not None:
+        pids = np.asarray(patch_ids)
+        if pids.shape != y.shape:
+            raise ValueError("patch_ids must have the same shape as data")
+        pids = pids[valid]
+    else:
+        pids = None
 
-    all_ind = np.arange(samp_size)
+    y = y[valid]
+    w = w[valid]
+    n = y.size
+    if n == 0:
+        return np.nan, np.nan
 
-    all_est = []
-    for i in range(n_realization):
-        sub_data_ind = np.random.choice(all_ind, subsamp_size)
+    w_tot = float(np.sum(w))
+    wy_tot = float(np.sum(w * y))
+    mean_full = wy_tot / w_tot
 
-        if sum(data[sub_data_ind]) == 0:
-            all_est.append(np.nan)
-        else:
-            all_est.append(
-                np.average(data[sub_data_ind], weights=weights[sub_data_ind])
-            )
+    if pids is not None:
+        _, group_idx = np.unique(pids, return_inverse=True)
+        n_groups = int(group_idx.max()) + 1
+    else:
+        n_groups = (
+            int(n_realization)
+            if n_realization is not None
+            else int(round(1.0 / remove_size))
+        )
+        n_groups = max(2, min(n, n_groups))
+        group_idx = np.arange(n) % n_groups
 
-    all_est = np.array(all_est)
+    if n_groups < 2:
+        return mean_full, np.nan
 
-    return np.mean(all_est), np.std(all_est)
+    w_grp = np.bincount(group_idx, weights=w, minlength=n_groups)
+    wy_grp = np.bincount(group_idx, weights=w * y, minlength=n_groups)
+    w_loo = w_tot - w_grp
+    keep = w_loo > 0.0
+    k_eff = int(np.sum(keep))
+    if k_eff < 2:
+        return mean_full, np.nan
+
+    loo_means = (wy_tot - wy_grp[keep]) / w_loo[keep]
+    jk_bar = float(np.mean(loo_means))
+    jk_var = ((k_eff - 1.0) / k_eff) * float(np.sum((loo_means - jk_bar) ** 2))
+    return mean_full, float(np.sqrt(jk_var))
 
 
 def func_bias_quad_1D(params, x_data):
@@ -401,6 +440,7 @@ def quad_corr_quant(
     verbose=False,
     seed=None,
     rng=None,
+    patch_ids=None,
 ):
     """Quadratic Correlation Quantity.
 
@@ -511,6 +551,7 @@ def quad_corr_quant(
                 weights[ind],
                 remove_size=0.2,
                 n_realization=50,
+                patch_ids=None if patch_ids is None else patch_ids[ind],
             )
             y_bin[j].append(r_jk[0])
             err_bin[j].append(r_jk[1])
@@ -953,6 +994,7 @@ def affine_corr(
     verbose=False,
     seed=None,
     rng=None,
+    patch_ids=None,
 ):
     """Affine Corr.
 
@@ -1061,6 +1103,7 @@ def affine_corr(
                 weights[ind],
                 remove_size=0.2,
                 n_realization=50,
+                patch_ids=None if patch_ids is None else patch_ids[ind],
             )
             y_bin[j].append(r_jk[0])
             err_bin[j].append(r_jk[1])

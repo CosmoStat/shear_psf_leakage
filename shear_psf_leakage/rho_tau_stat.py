@@ -25,6 +25,46 @@ DEFAULT_PATCH_SEED = 1234
 DEFAULT_PATCH_MIN_TOP = 6
 
 
+def hartlap_factor(n_samples, n_data):
+    """Hartlap et al. (2007) inverse-covariance debiasing factor.
+
+    Returns ``(n_samples - n_data - 2) / (n_samples - 1)`` so that
+    ``hartlap_factor * inv(S)`` is an unbiased estimator of the true precision
+    matrix ``inv(Sigma)`` when ``S`` is estimated from ``n_samples`` independent
+    realizations.
+    """
+    if n_samples <= n_data + 2:
+        raise ValueError(
+            f"Hartlap debiasing requires npatch > n_data + 2 "
+            f"(got npatch={n_samples}, n_data={n_data})."
+        )
+    return float((n_samples - n_data - 2) / (n_samples - 1))
+
+
+def percival_factors(n_samples, n_data, n_params):
+    """Dodelson-Schneider (2013) / Percival et al. (2014, Eq. 18 & 22) factors.
+
+    Returns ``(m1, m2)``:
+    - ``m1`` multiplies the parameter covariance derived from the Hartlap-debiased
+      precision matrix ``f_H * inv(S)``.
+    - ``m2 = m1 / f_H`` multiplies the parameter covariance derived from the raw
+      sample covariance ``S`` (e.g. ``(R^T S^-1 R)^-1`` or MC draws from ``S``).
+    """
+    if n_samples <= n_data + 4:
+        raise ValueError(
+            f"Dodelson-Schneider / Percival debiasing requires npatch > n_data + 4 "
+            f"(got npatch={n_samples}, n_data={n_data})."
+        )
+    denom = (n_samples - n_data - 1) * (n_samples - n_data - 4)
+    a_fac = 2.0 / denom
+    b_fac = (n_samples - n_data - 2) / denom
+    m1 = (1.0 + b_fac * (n_data - n_params)) / (
+        1.0 + a_fac + b_fac * (n_params + 1)
+    )
+    m2 = m1 / hartlap_factor(n_samples, n_data)
+    return float(m1), float(m2)
+
+
 def same_chip_factor(chip, w1, w2, held_out=None):
     """How often each star's pairs on its own chip must count to stand for a galaxy's.
 
@@ -2822,13 +2862,21 @@ class PSFErrorFit:
 
         output = np.array(output).flatten()
 
+        inv_cov_chi2 = inv_cov
+        inv_cov_mcmc = inv_cov
         if apply_debias:
-            inv_cov = (npatch - output.shape[0] - 2) / (npatch - 1) * inv_cov
+            f_h = hartlap_factor(npatch, output.shape[0])
+            m1, _ = percival_factors(npatch, output.shape[0], ndim)
+            inv_cov_chi2 = f_h * inv_cov
+            # Scale MCMC precision by f_H / m1 (= 1 / m2) so the Gaussian
+            # posterior covariance carries both Hartlap and Dodelson-Schneider /
+            # Percival (2014, Eq. 18 & 22) variance inflation.
+            inv_cov_mcmc = (f_h / m1) * inv_cov
 
         init = init + 1e-1 * np.random.randn(nwalkers, 5)
 
         sampler = emcee.EnsembleSampler(
-            nwalkers, 5, self.log_probability, args=(output, inv_cov)
+            nwalkers, 5, self.log_probability, args=(output, inv_cov_mcmc)
         )
 
         print("Run MCMC analysis...")
@@ -2881,7 +2929,7 @@ class PSFErrorFit:
                 )
 
             print(
-                f"Max log_likelihood: {self.log_likelihood(mcmc_result[1, :], output, inv_cov)}"
+                f"Max log_likelihood: {self.log_likelihood(mcmc_result[1, :], output, inv_cov_chi2)}"
             )
 
         flat_samples = flat_samples[:, dim_to_use]
@@ -3228,12 +3276,18 @@ class PSFErrorFit:
         """
         Compute the least square optimum of the residuals for the mean value measured by TreeCorr.
 
+        Note that any scalar debiasing factor on ``inv_cov`` cancels out of the
+        GLS point estimate; ``apply_debias=True`` validates ``npatch`` against
+        the data dimension, while covariance inflation is applied in
+        :meth:`get_least_squares_params_cov`, :meth:`get_least_squares_params_samples`,
+        and :meth:`run_chain`.
+
         Parameters
         ----------
         npatch : int
             The number of patches used to compute the covariance. (Default: 200)
         apply_debias : bool
-            If True, apply some debiasing of the inverse of the covariance matrix. (Default: False)
+            If True, validate ``npatch`` for Hartlap debiasing. (Default: False)
 
         Returns
         -------
@@ -3245,15 +3299,33 @@ class PSFErrorFit:
         assert self.cov_tau is not None, (
             "Please load a covariance matrix for the tau statistics."
         )
-        inv_cov = np.linalg.inv(self.cov_tau)
         if apply_debias:
-            inv_cov = (npatch - tau_vec.shape[0] - 2) / (npatch - 1) * inv_cov
-        return (
-            np.linalg.inv(rho_matrix.T @ inv_cov @ rho_matrix)
-            @ rho_matrix.T
-            @ inv_cov
-            @ tau_vec
+            hartlap_factor(npatch, tau_vec.shape[0])
+        inv_cov = np.linalg.inv(self.cov_tau)
+        return np.linalg.solve(
+            rho_matrix.T @ inv_cov @ rho_matrix,
+            rho_matrix.T @ inv_cov @ tau_vec,
         )
+
+    def get_least_squares_params_cov(self, npatch=200, apply_debias=False):
+        """Closed-form GLS parameter covariance, with optional Percival/DS inflation.
+
+        When ``apply_debias=True``, multiplies ``(R^T S_tau^-1 R)^-1`` by the
+        Percival et al. (2014) ``m2`` factor (combining Hartlap precision
+        debiasing and Dodelson-Schneider parameter-variance inflation).
+        """
+        rho_matrix = self.build_rho_matrix()
+        tau_vec = self.build_tau_vec()
+        assert self.cov_tau is not None, (
+            "Please load a covariance matrix for the tau statistics."
+        )
+        inv_cov = np.linalg.inv(self.cov_tau)
+        cov_params = np.linalg.inv(rho_matrix.T @ inv_cov @ rho_matrix)
+        if apply_debias:
+            n_params = rho_matrix.shape[1]
+            _, m2 = percival_factors(npatch, tau_vec.shape[0], n_params)
+            cov_params = m2 * cov_params
+        return cov_params
 
     def get_least_squares_params_samples(
         self, npatch, apply_debias=False, n_samples=10000, verbose=True
@@ -3261,13 +3333,20 @@ class PSFErrorFit:
         """
         Computes the least square optimum of the residuals by sampling rho and tau statistics from their covariance.
 
+        When ``apply_debias=True``, inflates ``cov_tau`` by the Percival et al.
+        (2014) ``m2`` factor (combining Hartlap precision debiasing and
+        Dodelson-Schneider parameter-variance inflation) before drawing ``tau``
+        realizations, so sampled parameter error bars carry calibrated coverage
+        for a covariance estimated from ``npatch`` realizations.
+
         Parameters
         ----------
         npatch : int
             The number of patches used to compute the covariance.
         apply_debias : bool
-            If True, apply some debiasing of the inverse of the covariance matrix. (Default: False)
-        nsamples : int
+            If True, apply Hartlap + Dodelson-Schneider / Percival (2014)
+            parameter-variance inflation to the ``tau`` draws. (Default: False)
+        n_samples : int
             The number of samples to draw from the covariance matrix.
         verbose : bool
             If True, prints several informations.
@@ -3316,39 +3395,36 @@ class PSFErrorFit:
             tau_mean += [tau_stats["tau_6_p"], tau_stats["tau_7_p"]]
         tau_mean = np.array(tau_mean).flatten()
 
-        for i in tqdm(range(n_samples)):
-            rho = np.random.multivariate_normal(rho_mean, self.cov_rho)
-            if self.use_eta and not self.use_fourth_moment:
-                rho = rho.reshape((6, -1))
-            elif not self.use_eta and self.use_fourth_moment:
-                rho = rho.reshape((10, -1))
-            elif self.use_eta and self.use_fourth_moment:
-                rho = rho.reshape((15, -1))
-            else:
-                rho = rho.reshape((3, -1))
-            rho_matrix = self.build_rho_matrix(rho)
-            tau = np.random.multivariate_normal(tau_mean, self.cov_tau)
-            tau_vec = self.build_tau_vec(tau)
-            inv_cov = np.linalg.inv(self.cov_tau)
-            if apply_debias:
-                inv_cov = (npatch - tau_vec.shape[0] - 2) / (npatch - 1) * inv_cov
-            if i == 0:
-                samples = (
-                    np.linalg.inv(rho_matrix.T @ inv_cov @ rho_matrix)
-                    @ rho_matrix.T
-                    @ inv_cov
-                    @ tau_vec
-                )
-            else:
-                samples = np.vstack(
-                    (
-                        samples,
-                        np.linalg.inv(rho_matrix.T @ inv_cov @ rho_matrix)
-                        @ rho_matrix.T
-                        @ inv_cov
-                        @ tau_vec,
-                    )
-                )
+        n_params = 2 + int(self.use_eta) + 2 * int(self.use_fourth_moment)
+        if self.use_eta and not self.use_fourth_moment:
+            n_rho_rows = 6
+        elif not self.use_eta and self.use_fourth_moment:
+            n_rho_rows = 10
+        elif self.use_eta and self.use_fourth_moment:
+            n_rho_rows = 15
+        else:
+            n_rho_rows = 3
+
+        inv_cov = np.linalg.inv(self.cov_tau)
+        cov_tau_draw = self.cov_tau
+        if apply_debias:
+            _, m2 = percival_factors(npatch, tau_mean.shape[0], n_params)
+            cov_tau_draw = m2 * self.cov_tau
+
+        rho_draws = np.random.multivariate_normal(
+            rho_mean, self.cov_rho, size=n_samples
+        )
+        tau_draws = np.random.multivariate_normal(
+            tau_mean, cov_tau_draw, size=n_samples
+        )
+        samples = np.empty((n_samples, n_params), dtype=float)
+        for i in tqdm(range(n_samples), disable=not verbose):
+            rho_matrix = self.build_rho_matrix(rho_draws[i].reshape((n_rho_rows, -1)))
+            tau_vec = self.build_tau_vec(tau_draws[i])
+            samples[i] = np.linalg.solve(
+                rho_matrix.T @ inv_cov @ rho_matrix,
+                rho_matrix.T @ inv_cov @ tau_vec,
+            )
         result, q = self.get_mcmc_from_samples(samples)
 
         if verbose:
@@ -3361,7 +3437,7 @@ class PSFErrorFit:
 
             print("Parameters constraints")
             print("----------------------")
-            for i in range(2 + self.use_eta + 2 * self.use_fourth_moment):
+            for i in range(n_params):
                 print(
                     "Parameter: "
                     + labels[i]
@@ -3384,7 +3460,7 @@ class PSFErrorFit:
         npatch : int
             The number of patches used to compute the covariance.
         apply_debias : bool
-            If True, apply some debiasing of the inverse of the covariance matrix. (Default: False)
+            If True, apply Hartlap debiasing of the inverse covariance matrix. (Default: False)
 
         Returns
         -------
@@ -3398,7 +3474,7 @@ class PSFErrorFit:
         )
         inv_cov = np.linalg.inv(self.cov_tau)
         if apply_debias:
-            inv_cov = (npatch - tau_vec.shape[0] - 2) / (npatch - 1) * inv_cov
+            inv_cov = hartlap_factor(npatch, tau_vec.shape[0]) * inv_cov
         return (tau_vec - rho_matrix @ theta) @ inv_cov @ (tau_vec - rho_matrix @ theta)
 
     def save_params(self, theta, catalog_id):
